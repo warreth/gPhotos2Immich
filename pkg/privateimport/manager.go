@@ -31,6 +31,8 @@ type Manager struct {
 	service *Service
 	status  Status
 	cancel  context.CancelFunc
+	closed  bool
+	done    chan struct{}
 }
 
 // NewManager creates a manager. A nil service makes Start return an error.
@@ -45,6 +47,10 @@ func (m *Manager) Start(_ context.Context, request Request) (Status, error) {
 		return Status{}, fmt.Errorf("private import is not configured")
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Status{}, fmt.Errorf("private import is not configured")
+	}
 	if m.status.Running {
 		status := m.status
 		m.mu.Unlock()
@@ -52,6 +58,8 @@ func (m *Manager) Start(_ context.Context, request Request) (Status, error) {
 	}
 	jobCtx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
+	done := make(chan struct{})
+	m.done = done
 	m.status = Status{
 		ID:        fmt.Sprintf("%d", time.Now().UnixNano()),
 		Running:   true,
@@ -62,6 +70,7 @@ func (m *Manager) Start(_ context.Context, request Request) (Status, error) {
 	m.mu.Unlock()
 
 	go func() {
+		defer close(done)
 		summary, err := m.service.Import(jobCtx, request, func(update Summary) {
 			m.mu.Lock()
 			if m.status.Running {
@@ -117,6 +126,24 @@ func (m *Manager) Cancel() {
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// Close prevents new jobs and cancels any in-flight work during reload or shutdown.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	cancel := m.cancel
+	done := m.done
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 

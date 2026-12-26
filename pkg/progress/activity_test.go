@@ -24,7 +24,7 @@ func TestActivityImportCycle(t *testing.T) {
 	RecordImport("Album A", false, true, false)
 	RecordImport("Album A", false, false, true)
 	FinishAlbum("Album A", 1, 1, 1)
-	FinishCycle(1, 1, 1)
+	FinishCycle(1, 1, 1, 0)
 
 	snap := CurrentSnapshot()
 	if snap.Running {

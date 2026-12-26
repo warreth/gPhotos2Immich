@@ -297,3 +297,22 @@ func TestLogBufferRedactsSecretSplitAcrossWrites(t *testing.T) {
 		t.Fatalf("log buffer missing redaction placeholder: %s", buf.String())
 	}
 }
+
+func TestCrossOriginProtectionRejectsCrossOriginWrite(t *testing.T) {
+	s := NewServer(filepath.Join(t.TempDir(), "config.json"))
+	cross := httptest.NewRequest(http.MethodPost, "https://photos.example.test/api/config", strings.NewReader(`{"googlePhotos":[]}`))
+	cross.Header.Set("Origin", "https://evil.example.test")
+	recCross := httptest.NewRecorder()
+	s.handler().ServeHTTP(recCross, cross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", recCross.Code)
+	}
+
+	same := httptest.NewRequest(http.MethodPost, "https://photos.example.test/api/config", strings.NewReader(`{"googlePhotos":[]}`))
+	same.Header.Set("Origin", "https://photos.example.test")
+	recSame := httptest.NewRecorder()
+	s.handler().ServeHTTP(recSame, same)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin POST, got %d %s", recSame.Code, recSame.Body)
+	}
+}

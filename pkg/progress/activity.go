@@ -3,6 +3,8 @@ package progress
 import (
 	"sync"
 	"time"
+
+	"warreth.dev/gphotos2immich/pkg/redact"
 )
 
 // Event is one structured activity entry shown in the Web UI. It is separate
@@ -165,7 +167,7 @@ func FinishAlbum(name string, added, skipped, failed int) {
 }
 
 // FinishCycle closes the import cycle.
-func FinishCycle(added, skipped, failed int) {
+func FinishCycle(added, skipped, failed, failedAlbums int) {
 	activity.mu.Lock()
 	defer activity.mu.Unlock()
 	activity.snap.Running = false
@@ -174,12 +176,12 @@ func FinishCycle(added, skipped, failed int) {
 	activity.snap.LastRun = nowUTC()
 	activity.snap.ActiveAlbums = nil
 	level := "success"
-	if failed > 0 {
+	if failed > 0 || failedAlbums > 0 {
 		level = "error"
 	}
 	activity.addEventLocked(Event{
 		Level: level, Category: "import", Message: "Sync cycle finished",
-		Fields: map[string]any{"added": added, "skipped": skipped, "failed": failed},
+		Fields: map[string]any{"added": added, "skipped": skipped, "failed": failed, "failedAlbums": failedAlbums},
 	})
 	activity.snap.UpdatedAt = nowUTC()
 	activity.notifyLocked()
@@ -283,6 +285,20 @@ func (s *activityStore) addEventLocked(event Event) {
 	s.nextID++
 	event.ID = s.nextID
 	event.Time = nowUTC()
+	event.Message = redact.SensitiveString(event.Message)
+	if event.Fields != nil {
+		fields := make(map[string]any, len(event.Fields))
+		for key, value := range event.Fields {
+			switch v := value.(type) {
+			case string:
+				value = redact.SensitiveString(v)
+			case error:
+				value = redact.SensitiveString(v.Error())
+			}
+			fields[key] = value
+		}
+		event.Fields = fields
+	}
 	s.events = append(s.events, event)
 	if len(s.events) > maxEvents {
 		s.events = s.events[len(s.events)-maxEvents:]

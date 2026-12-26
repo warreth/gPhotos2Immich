@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -42,6 +43,7 @@ type App struct {
 }
 
 type descriptionUpdate struct {
+	client          *immich.Client
 	assetID         string
 	description     string
 	waitForMetadata bool
@@ -265,10 +267,14 @@ func isPermissionError(err error) bool {
 }
 
 func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpdate) {
+	client := update.client
+	if client == nil {
+		client = a.Client
+	}
 	if update.waitForMetadata {
 		deadline := time.Now().Add(30 * time.Second)
 		for {
-			asset, err := a.Client.GetAsset(ctx, update.assetID)
+			asset, err := client.GetAsset(ctx, update.assetID)
 			if err == nil && asset.HasMetadata {
 				break
 			}
@@ -288,7 +294,7 @@ func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpda
 	}
 
 	if !update.force {
-		asset, err := a.Client.GetAsset(ctx, update.assetID)
+		asset, err := client.GetAsset(ctx, update.assetID)
 		if err == nil {
 			current := asset.ExifInfo.Description
 			if current != "" && current != update.description && !strings.Contains(current, "Source Album:") {
@@ -298,7 +304,7 @@ func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpda
 		}
 	}
 
-	if err := a.Client.UpdateAssetDescription(ctx, update.assetID, update.description); err != nil {
+	if err := client.UpdateAssetDescription(ctx, update.assetID, update.description); err != nil {
 		if isPermissionError(err) {
 			a.Logger.Warn("Immich API key is missing the asset.update permission; descriptions and live-photo links cannot be updated",
 				"asset_id", update.assetID, "error", err)
@@ -308,14 +314,15 @@ func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpda
 	}
 }
 
-func (a *App) queueUploadDescription(assetID, description string, isDup bool) {
+func (a *App) queueUploadDescription(cfg *config.Config, client *immich.Client, assetID, description string, isDup bool) {
 	if description == "" || assetID == "" {
 		return
 	}
-	if cfg := a.Config(); isDup && (cfg == nil || !cfg.UpdateExistingMetadata) {
+	if isDup && (cfg == nil || !cfg.UpdateExistingMetadata) {
 		return
 	}
 	a.queueDescription(descriptionUpdate{
+		client:          client,
 		assetID:         assetID,
 		description:     description,
 		waitForMetadata: !isDup,
@@ -323,8 +330,7 @@ func (a *App) queueUploadDescription(assetID, description string, isDup bool) {
 	})
 }
 
-func (a *App) maybeQueueDescription(assetID string, p googlephotos.Photo, albumTitle, albumURL string, globalAssets *immich.AssetIndex) {
-	cfg := a.Config()
+func (a *App) maybeQueueDescription(cfg *config.Config, client *immich.Client, assetID string, p googlephotos.Photo, albumTitle, albumURL string, globalAssets *immich.AssetIndex) {
 	if cfg == nil || !cfg.UpdateExistingMetadata || assetID == "" {
 		return
 	}
@@ -338,6 +344,7 @@ func (a *App) maybeQueueDescription(assetID string, p googlephotos.Photo, albumT
 		}
 	}
 	a.queueDescription(descriptionUpdate{
+		client:      client,
 		assetID:     assetID,
 		description: description,
 	})
@@ -517,38 +524,35 @@ func (a *App) Run(ctx context.Context) error {
 
 		if len(due) > 0 {
 			progress.BeginCycle(len(due))
-			// Fetch album list and global assets from Immich once per sync cycle
-			albumCache, err := a.Client.GetAlbums(ctx)
-			if err != nil {
-				a.Logger.Warn("Failed to fetch Immich album list", "error", err)
-			}
-
-			globalAssets, err := a.Client.SearchAssets(ctx, "gphotos2immich-go")
-			if err != nil {
-				a.Logger.Warn("Failed to fetch global assets, dedup state will be trusted without verification", "error", err)
-				globalAssets = nil
-			} else {
-				a.Logger.Debug("Pre-fetched global assets from Immich", "count", globalAssets.Count)
-				if stateCount := a.State.Count(); stateCount > 0 && globalAssets.Count*2 < stateCount {
-					a.Logger.Warn("Global asset search returned far fewer assets than the local dedup state; some state entries may look missing",
-						"state_entries", stateCount, "global_assets", globalAssets.Count)
-				}
-			}
-
 			a.Logger.Info("Processing due albums", "count", len(due), "album_workers", albumWorkers)
 
-			// Process due albums concurrently with bounded concurrency
+			// Share read-only caches within a cycle, keyed by the actual
+			// API key so different owners never share album or dedup caches.
+			owners := make(map[string]*importOwner)
 			sem := make(chan struct{}, albumWorkers)
 			var wg sync.WaitGroup
 			resultsCh := make(chan albumRunResult, len(due))
 			for _, ac := range due {
+				client, err := a.immichClientFor(cfg, ac)
+				if err != nil {
+					label := redact.AlbumLabel(ac.AlbumName, ac.URL)
+					progress.FailAlbum(label, err)
+					resultsCh <- albumRunResult{Album: label, Err: err}
+					continue
+				}
+				owner := owners[client.APIKey]
+				if owner == nil {
+					owner = &importOwner{client: client}
+					owners[client.APIKey] = owner
+				}
 				wg.Add(1)
-				go func(ac config.GooglePhotosConfig) {
+				go func(ac config.GooglePhotosConfig, owner *importOwner) {
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					resultsCh <- a.processAlbum(ctx, ac, albumCache, globalAssets)
-				}(ac)
+					owner.once.Do(func() { a.loadImportOwner(ctx, owner, id) })
+					resultsCh <- a.processAlbum(ctx, cfg, ac, owner)
+				}(ac, owner)
 			}
 			wg.Wait()
 			close(resultsCh)
@@ -560,7 +564,7 @@ func (a *App) Run(ctx context.Context) error {
 				skipped += result.Skipped
 				failed += result.Failed
 				if result.Err != nil {
-					failedAlbums = append(failedAlbums, fmt.Sprintf("%s: %v", result.Album, result.Err))
+					failedAlbums = append(failedAlbums, redact.String(fmt.Sprintf("%s: %v", result.Album, result.Err)))
 				}
 			}
 			if a.Notifier != nil {
@@ -583,14 +587,14 @@ func (a *App) Run(ctx context.Context) error {
 						map[string]any{"added": added, "albums": len(due)})
 				}
 			}
-			progress.FinishCycle(added, skipped, failed)
+			progress.FinishCycle(added, skipped, failed, len(failedAlbums))
 
 			// Schedule next runs and record completion
 			nowCompleted := time.Now()
 			nextEarliest := nowCompleted.Add(24 * time.Hour)
 			for _, ac := range due {
 				interval, err := time.ParseDuration(ac.SyncInterval)
-				if err != nil || interval == 0 {
+				if err != nil || interval <= 0 {
 					interval = 24 * time.Hour
 				}
 				nextRun[ac.URL] = nowCompleted.Add(interval)
@@ -641,18 +645,15 @@ type processResult struct {
 	BytesUploaded   int64
 }
 
-// immichClientFor returns the Immich client that imports this album. An album
-// can name an AccountMapping whose API key belongs to another Immich user, so
-// the assets land in that user's library (Option A). Unknown or keyless
-// mappings fall back to the primary client.
-func (a *App) immichClientFor(ac config.GooglePhotosConfig) *immich.Client {
-	cfg := a.Config()
-	if cfg == nil || a.Client == nil {
-		return a.Client
-	}
+// immichClientFor uses the explicit import account if one was selected.
+// An unavailable explicit account must not silently redirect imports to another user.
+func (a *App) immichClientFor(cfg *config.Config, ac config.GooglePhotosConfig) (*immich.Client, error) {
 	wanted := strings.TrimSpace(ac.ImmichAccountID)
 	if wanted == "" {
-		return a.Client
+		return a.Client, nil
+	}
+	if cfg == nil {
+		return nil, fmt.Errorf("selected Immich import account has no configured API key")
 	}
 	for _, acc := range cfg.Accounts {
 		if !strings.EqualFold(strings.TrimSpace(acc.ID), wanted) &&
@@ -661,53 +662,98 @@ func (a *App) immichClientFor(ac config.GooglePhotosConfig) *immich.Client {
 		}
 		key := strings.TrimSpace(acc.ImmichAPIKey)
 		if key == "" {
-			return a.Client
+			break
+		}
+		if a.Client != nil && key == a.Client.APIKey {
+			return a.Client, nil
 		}
 		workers := cfg.Workers
 		if workers < 1 {
 			workers = 1
 		}
-		return immich.NewClient(cfg.ApiURL, key, workers)
+		return immich.NewClient(cfg.ApiURL, key, workers), nil
 	}
-	return a.Client
+	return nil, fmt.Errorf("selected Immich import account has no configured API key")
 }
 
-// resolveAlbumID finds or creates the Immich album for a given config entry
-func (a *App) resolveAlbumID(ctx context.Context, ac config.GooglePhotosConfig, albumTitle string, albumCache []immich.Album, logger *slog.Logger, client *immich.Client) string {
+type importOwner struct {
+	once         sync.Once
+	client       *immich.Client
+	id           string
+	scope        string
+	albums       []immich.Album
+	albumListErr error
+	assets       *immich.AssetIndex
+	err          error
+}
+
+func (a *App) loadImportOwner(ctx context.Context, owner *importOwner, primaryID string) {
+	owner.id = primaryID
+	if owner.client != a.Client {
+		owner.id, _, owner.err = owner.client.GetUserOnce(ctx)
+	}
+	if owner.err == nil && owner.id == "" {
+		owner.err = fmt.Errorf("Immich did not return an import owner ID")
+	}
+	if owner.err != nil {
+		return
+	}
+	owner.scope = fmt.Sprintf("%x", sha256.Sum256([]byte(owner.client.CanonicalAPIURL()+"\x00"+owner.id)))
+	owner.albums, owner.albumListErr = owner.client.GetAlbums(ctx)
+	assets, err := owner.client.SearchAssets(ctx, "gphotos2immich-go", owner.id)
+	if err != nil {
+		a.Logger.Warn("Failed to fetch global assets for import owner, dedup state will be trusted without verification", "error", err)
+	} else {
+		a.Logger.Debug("Pre-fetched global assets from Immich", "count", assets.Count)
+		if stateCount := a.State.Count(); stateCount > 0 && assets.Count*2 < stateCount {
+			a.Logger.Warn("Global asset search returned far fewer assets than the local dedup state; some state entries may look missing",
+				"state_entries", stateCount, "global_assets", assets.Count)
+		}
+		owner.assets = assets
+	}
+}
+
+// resolveAlbumID finds or creates the Immich album for a given config entry.
+func (a *App) resolveAlbumID(ctx context.Context, ac config.GooglePhotosConfig, albumTitle string, logger *slog.Logger, owner *importOwner) (string, error) {
 	if ac.ImmichAlbumID != "" {
-		return ac.ImmichAlbumID
+		return ac.ImmichAlbumID, nil
+	}
+	if owner.albumListErr != nil {
+		return "", fmt.Errorf("list Immich albums: %w", owner.albumListErr)
 	}
 	wanted := strings.TrimSpace(albumTitle)
-	for _, album := range albumCache {
+	for _, album := range owner.albums {
+		if album.Shared || (owner.id != "" && album.OwnerID != "" && album.OwnerID != owner.id) {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(album.AlbumName), wanted) {
-			return album.Id
+			return album.Id, nil
 		}
 	}
 	logger.Info("Creating Immich album", "title", albumTitle)
-	newAlbum, err := client.CreateAlbum(ctx, albumTitle)
+	newAlbum, err := owner.client.CreateAlbum(ctx, albumTitle)
 	if err != nil {
-		logger.Error("Error creating album", "error", err)
-		return ""
+		return "", fmt.Errorf("create Immich album: %w", err)
 	}
-	return newAlbum.Id
+	if newAlbum.Id == "" {
+		return "", fmt.Errorf("create Immich album: empty album ID")
+	}
+	return newAlbum.Id, nil
 }
 
 // prefetchAlbumAssets fetches existing assets from an Immich album for deduplication.
-func (a *App) prefetchAlbumAssets(ctx context.Context, albumId string, logger *slog.Logger, client *immich.Client) *immich.AssetIndex {
-	index := immich.NewAssetIndex()
-	if albumId == "" {
-		return index
-	}
-	albumDetails, err := client.GetAlbum(ctx, albumId)
+func (a *App) prefetchAlbumAssets(ctx context.Context, albumID string, owner *importOwner) (*immich.AssetIndex, error) {
+	album, err := owner.client.GetAlbum(ctx, albumID)
 	if err != nil {
-		logger.Warn("Failed to fetch album details", "error", err)
-		return index
+		return nil, fmt.Errorf("read Immich album: %w", err)
 	}
-	for _, asset := range albumDetails.Assets {
-		index.Add(asset.Id, asset.OriginalFileName, "", "")
+	index := immich.NewAssetIndex()
+	for _, asset := range album.Assets {
+		if owner.id == "" || asset.OwnerID == "" || asset.OwnerID == owner.id {
+			index.Add(asset.Id, asset.OriginalFileName, asset.Type, "")
+		}
 	}
-	logger.Debug("Pre-fetched album assets", "count", index.Count)
-	return index
+	return index, nil
 }
 
 type albumRunResult struct {
@@ -718,13 +764,14 @@ type albumRunResult struct {
 	Err     error
 }
 
-func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, albumCache []immich.Album, globalAssets *immich.AssetIndex) albumRunResult {
-	cfg := a.Config()
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
+func (a *App) processAlbum(ctx context.Context, cfg *config.Config, ac config.GooglePhotosConfig, owner *importOwner) albumRunResult {
 	logger := a.Logger.With("album_ref", redact.Ref(ac.URL))
 	logger.Info("Syncing Google Photos Album")
+	if owner.err != nil {
+		label := redact.AlbumLabel(ac.AlbumName, ac.URL)
+		progress.FailAlbum(label, owner.err)
+		return albumRunResult{Album: label, Err: owner.err}
+	}
 
 	album, err := googlephotos.ScrapeAlbum(ctx, a.GPClient, ac.URL)
 	if err != nil {
@@ -734,6 +781,13 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 		return albumRunResult{Album: label, Err: err}
 	}
 
+	return a.importAlbum(ctx, cfg, ac, owner, album, logger)
+}
+
+func (a *App) importAlbum(ctx context.Context, cfg *config.Config, ac config.GooglePhotosConfig, owner *importOwner, album *googlephotos.Album, logger *slog.Logger) albumRunResult {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
 	albumTitle := album.Title
 	if ac.AlbumName != "" {
 		albumTitle = ac.AlbumName
@@ -746,9 +800,19 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 		return albumRunResult{Album: albumTitle}
 	}
 
-	albumClient := a.immichClientFor(ac)
-	albumId := a.resolveAlbumID(ctx, ac, albumTitle, albumCache, logger, albumClient)
-	existingFiles := a.prefetchAlbumAssets(ctx, albumId, logger, albumClient)
+	albumId, err := a.resolveAlbumID(ctx, ac, albumTitle, logger, owner)
+	if err != nil {
+		logger.Error("Error resolving album", "error", err)
+		progress.FailAlbum(albumTitle, err)
+		return albumRunResult{Album: albumTitle, Err: err}
+	}
+	existingFiles, err := a.prefetchAlbumAssets(ctx, albumId, owner)
+	if err != nil {
+		logger.Warn("Failed to fetch album details", "error", err)
+		progress.FailAlbum(albumTitle, err)
+		return albumRunResult{Album: albumTitle, Err: err}
+	}
+	globalAssets := owner.assets
 
 	globalCount := 0
 	if globalAssets != nil {
@@ -788,7 +852,7 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 		go func() {
 			defer wg.Done()
 			for p := range jobs {
-				id, uploaded, bytesDown, bytesUp, err := a.processItem(ctx, cfg, albumClient, p, albumTitle, ac.URL, existingFiles, globalAssets)
+				id, uploaded, bytesDown, bytesUp, err := a.processItem(ctx, cfg, owner, p, albumTitle, ac.URL, existingFiles)
 				results <- processResult{ID: id, WasUploaded: uploaded, Error: err, BytesDownloaded: bytesDown, BytesUploaded: bytesUp}
 			}
 		}()
@@ -817,7 +881,22 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 	if flushInterval < 1 {
 		flushInterval = 1
 	}
-	lastFlushCount := 0
+	flush := func(ids []string) ([]string, error) {
+		if albumId == "" || len(ids) == 0 {
+			return nil, nil
+		}
+		err := owner.client.AddAssetsToAlbum(ctx, albumId, ids)
+		if err == nil {
+			return nil, nil
+		}
+		logger.Error("Error adding assets to album", "error", err)
+		var membership *immich.AlbumMembershipError
+		if errors.As(err, &membership) {
+			return membership.Pending, err
+		}
+		return ids, err
+	}
+	var failedMembership []string
 
 	for res := range results {
 		processed++
@@ -846,14 +925,11 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 		tracker.RecordItem(res.BytesDownloaded, res.BytesUploaded, wasAdded, wasSkipped, wasFailed)
 		progress.RecordImport(albumTitle, wasAdded, wasSkipped, wasFailed)
 
-		// Flush new assets to album periodically for incremental progress
-		if albumId != "" && len(newAssetIds) > lastFlushCount && processed%flushInterval == 0 {
-			batch := newAssetIds[lastFlushCount:]
-			lastFlushCount = len(newAssetIds)
-			logger.Debug("Adding assets to album (incremental)", "count", len(batch), "progress", fmt.Sprintf("%d/%d", processed, total))
-			if err := a.Client.AddAssetsToAlbum(ctx, albumId, batch); err != nil {
-				logger.Error("Error adding assets to album", "error", err)
-			}
+		// Keep failed IDs until finalization without holding up later batches.
+		if processed%flushInterval == 0 {
+			pending, _ := flush(newAssetIds)
+			failedMembership = append(failedMembership, pending...)
+			newAssetIds = newAssetIds[:0]
 		}
 
 		// Log progress every 100 items in debug mode
@@ -865,14 +941,8 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 	// Stop tracker and print final summary
 	tracker.Stop()
 
-	// Final flush: add remaining unflushed assets to album
-	if albumId != "" && len(newAssetIds) > lastFlushCount {
-		remaining := newAssetIds[lastFlushCount:]
-		logger.Debug("Finalizing album assets", "count", len(remaining), "album", albumTitle)
-		if err := a.Client.AddAssetsToAlbum(ctx, albumId, remaining); err != nil {
-			logger.Error("Error adding assets to album", "error", err)
-		}
-	}
+	// Final flush retries any IDs that failed during incremental flushes.
+	_, membershipErr := flush(append(failedMembership, newAssetIds...))
 	if cfg.Debug {
 		logger.Info("Sync finished", "added", added, "skipped", skipped, "failed", failed, "total", processed)
 	}
@@ -882,17 +952,33 @@ func (a *App) processAlbum(ctx context.Context, ac config.GooglePhotosConfig, al
 		logger.Warn("Failed to save dedup state", "error", err)
 	}
 
-	progress.FinishAlbum(albumTitle, added, skipped, failed)
-	return albumRunResult{Album: albumTitle, Added: added, Skipped: skipped, Failed: failed}
+	result := albumRunResult{Album: albumTitle, Added: added, Skipped: skipped, Failed: failed}
+	if ctx.Err() != nil {
+		result.Err = ctx.Err()
+		progress.FailAlbum(albumTitle, result.Err)
+	} else if membershipErr != nil {
+		result.Err = fmt.Errorf("album membership incomplete: %w", membershipErr)
+		progress.FailAlbum(albumTitle, result.Err)
+	} else {
+		progress.FinishAlbum(albumTitle, added, skipped, failed)
+	}
+	return result
 }
 
-func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immich.Client, p googlephotos.Photo, albumTitle, albumURL string, albumAssets, globalAssets *immich.AssetIndex) (string, bool, int64, int64, error) {
+func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *importOwner, p googlephotos.Photo, albumTitle, albumURL string, albumAssets *immich.AssetIndex) (string, bool, int64, int64, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
+	client := owner.client
+	globalAssets := owner.assets
+	isPrimaryOwner := client == a.Client
 	safeId := strings.ReplaceAll(p.ID, "/", "_")
 	safeId = strings.ReplaceAll(safeId, ":", "_")
 	baseName := fmt.Sprintf("gp_%s", safeId)
+	stateKey := baseName
+	if owner.scope != "" {
+		stateKey = "asset/" + owner.scope + "/" + baseName
+	}
 	isVideoItem := p.IsVideo
 	if isVideoItem && cfg.SkipVideos {
 		a.Logger.Debug("Skipping video item", "id", p.ID)
@@ -903,8 +989,8 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 	// is authoritative even when the persistent state is stale.
 	if assetId, exists := findIndexedAsset(albumAssets, baseName, isVideoItem); exists {
 		a.Logger.Debug("Asset already in album (Immich album lookup)", "id", assetId, "filename", baseName)
-		a.State.Set(baseName, assetId)
-		a.maybeQueueDescription(assetId, p, albumTitle, albumURL, globalAssets)
+		a.State.Set(stateKey, assetId)
+		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
 		return "", false, 0, 0, nil
 	}
 
@@ -912,19 +998,22 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 	// replacements whose filename carries a ".cmp" marker.
 	if assetId, exists := findIndexedAsset(globalAssets, baseName, isVideoItem); exists {
 		a.Logger.Debug("Asset exists in Immich (global search), adding to album", "id", assetId, "filename", baseName)
-		a.State.Set(baseName, assetId)
-		a.maybeQueueDescription(assetId, p, albumTitle, albumURL, globalAssets)
+		a.State.Set(stateKey, assetId)
+		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
 		return assetId, false, 0, 0, nil
 	}
 
 	// Persistent local state catches assets uploaded under a different
 	// deviceId/filename. Verify it when the global index is available so
 	// deletions and compressed replacements are handled correctly.
-	stateAssetID, stateAction := a.resolveStateAsset(baseName, isVideoItem, globalAssets)
+	stateAssetID, stateAction := a.resolveStateAsset(cfg, stateKey, baseName, isPrimaryOwner, isVideoItem, globalAssets)
 	switch stateAction {
 	case stateUse:
 		a.Logger.Debug("Asset found in persistent dedup cache", "id", stateAssetID, "filename", baseName)
-		a.maybeQueueDescription(stateAssetID, p, albumTitle, albumURL, globalAssets)
+		a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets)
+		if albumAssets != nil && albumAssets.IDs[stateAssetID] {
+			return "", false, 0, 0, nil
+		}
 		return stateAssetID, false, 0, 0, nil
 	case stateSkip:
 		a.Logger.Debug("State asset no longer exists in Immich, skipping (dedupMode=safe)",
@@ -973,7 +1062,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 		if (downloadedIsVideo && stateType == "VIDEO") || (!downloadedIsVideo && stateType == "IMAGE") {
 			a.Logger.Debug("Downloaded media matches existing state asset, skipping upload",
 				"id", stateAssetID, "filename", baseName)
-			a.maybeQueueDescription(stateAssetID, p, albumTitle, albumURL, globalAssets)
+			a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets)
 			return stateAssetID, false, bytesDownloaded, 0, nil
 		}
 	}
@@ -1060,7 +1149,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 
 			// Upload the video part first
 			videoFilename := baseName + motionVideoExt
-			videoId, videoDup, videoErr := a.Client.UploadAssetFromOpener(ctx,
+			videoId, videoDup, videoErr := client.UploadAssetFromOpener(ctx,
 				videoPayload.Open, videoFilename, p.TakenAt, "", immich.UploadOptions{Visibility: "hidden"})
 			if videoErr != nil {
 				a.Logger.Warn("Failed to upload motion video, uploading image as static photo", "error", videoErr)
@@ -1072,10 +1161,10 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 			var uploadedId string
 			var isDup bool
 			if videoId != "" {
-				uploadedId, isDup, err = a.Client.UploadAssetFromOpener(ctx,
+				uploadedId, isDup, err = client.UploadAssetFromOpener(ctx,
 					imagePayload.Open, filename, p.TakenAt, description, immich.UploadOptions{LivePhotoVideoID: videoId})
 			} else {
-				uploadedId, isDup, err = a.Client.UploadAssetFromOpener(ctx,
+				uploadedId, isDup, err = client.UploadAssetFromOpener(ctx,
 					imagePayload.Open, filename, p.TakenAt, description, immich.UploadOptions{})
 			}
 			if err != nil {
@@ -1087,7 +1176,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 			// Only apply the live photo link for deduplicated assets, since UploadAssetWithLive
 			// already applied it during the initial upload
 			if videoId != "" && isDup {
-				if linkErr := a.Client.LinkLivePhotoToAsset(ctx, uploadedId, videoId); linkErr != nil {
+				if linkErr := client.LinkLivePhotoToAsset(ctx, uploadedId, videoId); linkErr != nil {
 					if isPermissionError(linkErr) {
 						a.Logger.Warn("Immich API key is missing the asset.update permission; live-photo link was not applied",
 							"photo_id", uploadedId, "video_id", videoId, "error", linkErr)
@@ -1101,8 +1190,8 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 			if videoId != "" {
 				bytesUploaded += videoPayload.Size()
 			}
-			a.State.Set(baseName, uploadedId)
-			a.queueUploadDescription(uploadedId, description, isDup)
+			a.State.Set(stateKey, uploadedId)
+			a.queueUploadDescription(cfg, client, uploadedId, description, isDup)
 			if isDup {
 				a.Logger.Debug("Motion photo deduplicated by Immich", "filename", filename, "id", uploadedId)
 				return uploadedId, false, bytesDownloaded, bytesUploaded, nil
@@ -1115,7 +1204,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 		primaryPayload = imagePayload
 	}
 
-	uploadedId, isDup, err := a.Client.UploadAssetFromOpener(ctx, primaryPayload.Open, filename, p.TakenAt, description, immich.UploadOptions{})
+	uploadedId, isDup, err := client.UploadAssetFromOpener(ctx, primaryPayload.Open, filename, p.TakenAt, description, immich.UploadOptions{})
 	if err != nil {
 		return "", false, bytesDownloaded, 0, fmt.Errorf("error uploading %s: %w", filename, err)
 	}
@@ -1124,8 +1213,8 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 	}
 
 	bytesUploaded := primaryPayload.Size()
-	a.State.Set(baseName, uploadedId)
-	a.queueUploadDescription(uploadedId, description, isDup)
+	a.State.Set(stateKey, uploadedId)
+	a.queueUploadDescription(cfg, client, uploadedId, description, isDup)
 
 	if isDup {
 		a.Logger.Debug("Asset deduplicated by Immich", "filename", filename, "id", uploadedId)
@@ -1162,16 +1251,20 @@ const (
 //   - stateUse: the entry is still valid (or a replacement was adopted).
 //   - stateSkip: the asset was deleted and safe mode says to respect that.
 //   - stateReupload: the asset is missing and repair mode wants it back.
-func (a *App) resolveStateAsset(baseName string, isVideo bool, globalAssets *immich.AssetIndex) (string, stateAction) {
-	assetID, exists := a.State.Get(baseName)
+func (a *App) resolveStateAsset(cfg *config.Config, stateKey, baseName string, isPrimaryOwner, isVideo bool, globalAssets *immich.AssetIndex) (string, stateAction) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	assetID, exists := a.State.Get(stateKey)
+	fromLegacy := false
+	if !exists && isPrimaryOwner && stateKey != baseName {
+		assetID, exists = a.State.Get(baseName)
+		fromLegacy = exists
+	}
 	if !exists {
 		return "", stateNone
 	}
 
-	cfg := a.Config()
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
 	if !cfg.VerifyDedupState() || globalAssets == nil {
 		return assetID, stateUse
 	}
@@ -1179,6 +1272,9 @@ func (a *App) resolveStateAsset(baseName string, isVideo bool, globalAssets *imm
 	if globalAssets.IDs[assetID] {
 		stateType := globalAssets.Types[assetID]
 		if (isVideo && stateType == "VIDEO") || (!isVideo && stateType == "IMAGE") {
+			if fromLegacy {
+				a.State.Set(stateKey, assetID)
+			}
 			return assetID, stateUse
 		}
 		// The state points at a different media type. This is the old HEIC
@@ -1191,7 +1287,7 @@ func (a *App) resolveStateAsset(baseName string, isVideo bool, globalAssets *imm
 
 	if cfg.AdoptReplacements() {
 		if replacement, ok := globalAssets.FindReplacement(baseName, isVideo); ok {
-			a.State.Set(baseName, replacement)
+			a.State.Set(stateKey, replacement)
 			return replacement, stateUse
 		}
 	}

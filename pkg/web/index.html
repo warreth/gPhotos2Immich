@@ -2463,6 +2463,7 @@
             accountFocus: null,
             toastTimer: null,
             immichAlbums: [],
+            immichAlbumsByAccount: new Map(),
             webSession: { connected: false },
             googleAccount: { connected: false, email: '' },
             privateAlbums: [],
@@ -2805,7 +2806,15 @@
                 }
                 updateAlbumBackupState(row);
             });
-            accountSelect.addEventListener('change', () => updateAlbumImportOwner(row));
+            accountSelect.addEventListener('change', () => {
+                select.value = '';
+                delete select.dataset.manual;
+                updateAlbumImportOwner(row);
+                refreshAlbumTarget(row);
+                updateAlbumBackupState(row);
+                loadImmichAlbums();
+                scheduleAutosave();
+            });
             urlInput.addEventListener('input', () => scheduleAlbumDetection(row));
             urlInput.addEventListener('change', () => scheduleAlbumDetection(row));
             nameInput.addEventListener('input', () => scheduleAlbumNameDetection(row));
@@ -2883,20 +2892,25 @@
             return override || row.dataset.googleTitle || '';
         }
 
-        function findExactImmichAlbum(title) {
+        function albumTargets(row) {
+            const account = row.querySelector('[data-field="immichAccountId"]')?.value;
+            return account ? (state.immichAlbumsByAccount.get(account) || []) : state.immichAlbums;
+        }
+
+        function findExactImmichAlbum(title, albums) {
             const wanted = normalizeAlbumTitle(title);
             if (!wanted) return null;
-            return (state.immichAlbums || []).find(album => normalizeAlbumTitle(album.name) === wanted) || null;
+            return (albums || []).find(album => !album.shared && normalizeAlbumTitle(album.name) === wanted) || null;
         }
 
         // Rank the other albums by shared words, with a bonus when one name
         // contains the other. Suggestions are never selected automatically.
-        function suggestImmichAlbums(title, limit = 3) {
+        function suggestImmichAlbums(title, albums, limit = 3) {
             const wanted = normalizeAlbumTitle(title);
             if (!wanted) return [];
             const wantedWords = new Set(wanted.split(' ').filter(Boolean));
             const scored = [];
-            for (const album of (state.immichAlbums || [])) {
+            for (const album of (albums || [])) {
                 const name = normalizeAlbumTitle(album.name);
                 if (!name || name === wanted) continue;
                 const words = new Set(name.split(' ').filter(Boolean));
@@ -2926,7 +2940,7 @@
             const select = row.querySelector('[data-field="immichAlbumId"]');
             if (!select) return;
             const title = albumRowTitle(row);
-            const exact = findExactImmichAlbum(title);
+            const exact = findExactImmichAlbum(title, albumTargets(row));
             if (select.dataset.manual === 'true') {
                 if (!select.value) {
                     setAlbumDetectStatus(row, 'Will create a new album');
@@ -2936,7 +2950,7 @@
                     setAlbumDetectStatus(row, `Matched ${exact.name} (${exact.items || 0} items)`, 'success');
                     return;
                 }
-                const album = (state.immichAlbums || []).find(item => item.id === select.value);
+                const album = albumTargets(row).find(item => item.id === select.value);
                 setAlbumDetectStatus(row, `Selected manually: ${album ? album.name : select.value}`, 'success');
                 return;
             }
@@ -2963,7 +2977,7 @@
         function refreshAlbumTarget(row, options = {}) {
             const select = row.querySelector('[data-field="immichAlbumId"]');
             if (!select) return;
-            const albums = state.immichAlbums || [];
+            const albums = albumTargets(row);
             const title = albumRowTitle(row);
             const manual = select.dataset.manual === 'true';
             const previous = select.value;
@@ -2972,8 +2986,8 @@
                 updateAlbumDetectStatus(row);
                 return;
             }
-            const exact = findExactImmichAlbum(title);
-            const suggestions = exact ? [] : suggestImmichAlbums(title);
+            const exact = findExactImmichAlbum(title, albums);
+            const suggestions = exact ? [] : suggestImmichAlbums(title, albums);
             const suggestedIds = new Set(suggestions.map(album => album.id));
             const rest = albums.filter(album => !suggestedIds.has(album.id));
             const optionHtml = album => `<option value="${escapeHtml(album.id)}">${escapeHtml(album.name)} (${album.items || 0})</option>`;
@@ -3129,17 +3143,24 @@
         }
 
         async function loadImmichAlbums() {
-            try {
-                const res = await fetch('/api/google/albums');
-                if (!res.ok) return;
-                const data = await res.json();
-                state.immichAlbums = data.albums || [];
-            } catch (err) {
-                return;
-            }
-            qsa('#albumList .album-row').forEach(row => refreshAlbumTarget(row));
+            const rows = qsa('#albumList .album-row');
+            const accountIDs = new Set(rows.map(row => row.querySelector('[data-field="immichAccountId"]')?.value || ''));
+            accountIDs.add('');
+            await Promise.all([...accountIDs].map(async id => {
+                try {
+                    const path = id ? '/api/google/albums?immichAccountId=' + encodeURIComponent(id) : '/api/google/albums';
+                    const res = await fetch(path);
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    if (id) state.immichAlbumsByAccount.set(id, data.albums || []);
+                    else state.immichAlbums = data.albums || [];
+                } catch (err) {
+                    // A missing list leaves manual selections available.
+                }
+            }));
+            rows.filter(row => row.isConnected).forEach(row => refreshAlbumTarget(row));
             populatePrivateTargets();
-            qsa('#albumList .album-row').forEach(row => detectAlbumRow(row));
+            rows.filter(row => row.isConnected).forEach(row => detectAlbumRow(row));
         }
 
         function populateAlbumAccountSelect(select, selected) {
@@ -4939,6 +4960,8 @@
                 updateNtfyPill();
 
                 $('albumList').innerHTML = '';
+                state.immichAlbums = [];
+                state.immichAlbumsByAccount.clear();
                 (config.googlePhotos || []).forEach(gp => addAlbumRow(gp));
                 updateAlbumCount();
                 updateOverviewStats();
@@ -5649,8 +5672,9 @@
                 state.config.apiURL = apiURL;
                 const url = $('wizAlbumUrl').value.trim();
                 const albumName = $('wizAlbumName').value.trim();
-                $('albumList').innerHTML = '';
-                if (url) addAlbumRow({ url, albumName, syncInterval: '12h' });
+                if (url && !qsa('#albumList [data-field="url"]').some(input => input.value.trim() === url)) {
+                    addAlbumRow({ url, albumName, syncInterval: '12h' });
+                }
 
                 result.textContent = 'Saving...';
                 const saved = await saveConfig();

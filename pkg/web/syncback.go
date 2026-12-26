@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"warreth.dev/gphotos2immich/pkg/config"
+	"warreth.dev/gphotos2immich/pkg/immich"
 	"warreth.dev/gphotos2immich/pkg/syncback"
 )
 
@@ -82,6 +84,35 @@ func (s *Server) handleGoogleAlbums(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+
+	if accountID := strings.TrimSpace(r.URL.Query().Get("immichAccountId")); accountID != "" {
+		cfg, err := config.ReadConfig(s.configPath)
+		if err != nil {
+			http.Error(w, "Immich is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		for _, account := range cfg.Accounts {
+			if (!strings.EqualFold(account.ID, accountID) && !strings.EqualFold(account.ImmichUserID, accountID)) || account.ImmichAPIKey == "" {
+				continue
+			}
+			albums, err := immich.NewClient(cfg.ApiURL, account.ImmichAPIKey, 1).GetAlbums(ctx)
+			if err != nil {
+				http.Error(w, "Could not read the selected account's Immich albums", http.StatusBadGateway)
+				return
+			}
+			options := make([]syncback.Club, 0, len(albums))
+			for _, album := range albums {
+				options = append(options, syncback.Club{
+					ID: album.Id, Name: album.AlbumName, Items: max(album.AssetCount, len(album.Assets)), Shared: album.Shared,
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"albums": options})
+			return
+		}
+		http.Error(w, "Selected Immich import account has no configured API key", http.StatusBadRequest)
+		return
+	}
 
 	albums, err := sb.ImmichAlbums(ctx)
 	w.Header().Set("Content-Type", "application/json")

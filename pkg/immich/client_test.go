@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -65,7 +67,7 @@ func TestSearchAssetsUsesFilterAndCursor(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(server.URL, "key", 1)
-	index, err := client.SearchAssets(context.Background(), "gphotos2immich-go")
+	index, err := client.SearchAssets(context.Background(), "gphotos2immich-go", "")
 	if err != nil {
 		t.Fatalf("search failed: %v", err)
 	}
@@ -100,7 +102,7 @@ func TestSearchAssetsFallsBackToDeviceID(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(server.URL, "key", 1)
-	index, err := client.SearchAssets(context.Background(), "gphotos2immich-go")
+	index, err := client.SearchAssets(context.Background(), "gphotos2immich-go", "")
 	if err != nil {
 		t.Fatalf("search failed: %v", err)
 	}
@@ -363,5 +365,56 @@ func TestDownloadAssetKeepsOtherForbiddenErrors(t *testing.T) {
 	err := NewClient(server.URL, "key", 1).DownloadAssetToFile(context.Background(), "a1", t.TempDir()+"/a1.jpg")
 	if err == nil || errors.Is(err, ErrAssetDownloadForbidden) {
 		t.Fatalf("err = %v, want an unrelated forbidden error", err)
+	}
+}
+
+func TestAlbumMembershipContinuesAfterARejectedAsset(t *testing.T) {
+	var batches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		batches.Add(1)
+		var request struct {
+			IDs []string `json:"ids"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		results := make([]map[string]any, 0, len(request.IDs))
+		for _, id := range request.IDs {
+			result := map[string]any{"id": id, "success": id != "asset-0"}
+			if id == "asset-0" {
+				result["error"] = "no_permission"
+			}
+			results = append(results, result)
+		}
+		json.NewEncoder(w).Encode(results)
+	}))
+	defer server.Close()
+	ids := make([]string, 201)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("asset-%d", i)
+	}
+	client := NewClient(server.URL, "fixture", 1)
+	var membership *AlbumMembershipError
+	err := client.AddAssetsToAlbum(context.Background(), "album", ids)
+	if !errors.As(err, &membership) || len(membership.Pending) != 1 || membership.Pending[0] != "asset-0" {
+		t.Fatalf("expected one unresolved ID, got %+v (%v)", membership, err)
+	}
+	if batches.Load() != 3 {
+		t.Fatalf("sent %d batches, want all 3", batches.Load())
+	}
+}
+
+func TestCanonicalAPIURLKeepsBasePathsAndNonDefaultPorts(t *testing.T) {
+	for input, want := range map[string]string{
+		"https://IMMICH.example.test:443/api/":    "https://immich.example.test/api",
+		"https://immich.example.test/api":         "https://immich.example.test/api",
+		"http://IMMICH.example.test:80/media/api": "http://immich.example.test/media/api",
+		"https://IMMICH.example.test:2443/api":    "https://immich.example.test:2443/api",
+		"http://[FE80::1%25LAN]:80/api":           "http://[fe80::1%25LAN]/api",
+	} {
+		if got := NewClient(input, "", 1).CanonicalAPIURL(); got != want {
+			t.Errorf("%s canonicalizes to %s, want %s", input, got, want)
+		}
 	}
 }

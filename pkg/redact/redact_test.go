@@ -217,3 +217,15 @@ func TestAlbumLabel(t *testing.T) {
 		t.Fatalf("AlbumLabel() empty = %q, want album", got)
 	}
 }
+
+func TestRedactGoogleLinksWithExplicitHTTPSPort(t *testing.T) {
+	for _, link := range []string{
+		"https://photos.app.goo.gl:443/fixture-share",
+		"https://photos.google.com:443/album/fixture-share",
+		"https://lh3.googleusercontent.com:443/fixture-share",
+	} {
+		if got := SensitiveString(link); strings.Contains(got, "fixture-share") {
+			t.Errorf("share reference survived redaction: %q", got)
+		}
+	}
+}

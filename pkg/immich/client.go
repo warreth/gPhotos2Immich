@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,9 +33,12 @@ const (
 var ErrAssetDownloadForbidden = errors.New("the Immich API key used for the connection cannot download original photos; enable the asset.download permission on that key and try again")
 
 type Album struct {
-	AlbumName string       `json:"albumName"`
-	Id        string       `json:"id"`
-	Assets    []AlbumAsset `json:"assets"`
+	Shared     bool         `json:"shared"`
+	AssetCount int          `json:"assetCount"`
+	OwnerID    string       `json:"ownerId"`
+	AlbumName  string       `json:"albumName"`
+	Id         string       `json:"id"`
+	Assets     []AlbumAsset `json:"assets"`
 }
 
 // AlbumAsset is one asset inside an album listing.
@@ -201,9 +206,38 @@ type Client struct {
 	downloadClient *http.Client
 }
 
+// Hostnames are case-insensitive, but IPv6 interface zone names are not.
+func normalizedHostname(hostname string) string {
+	address, zone, hasZone := strings.Cut(hostname, "%")
+	if hasZone {
+		return strings.ToLower(address) + "%" + zone
+	}
+	return strings.ToLower(address)
+}
+
+// CanonicalAPIURL is the endpoint identity used in persistent state. Network
+// requests retain the configured spelling, including any IPv6 zone.
+func (c *Client) CanonicalAPIURL() string {
+	u, err := url.Parse(c.APIURL)
+	if err != nil || u.Hostname() == "" {
+		return c.APIURL
+	}
+	host, port := normalizedHostname(u.Hostname()), u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	u.Host = host
+	return u.String()
+}
+
 // NewClient creates an Immich API client with connection pooling tuned to the given concurrency level
 func NewClient(apiURL, apiKey string, maxConnsPerHost int) *Client {
-	apiURL = strings.TrimSuffix(apiURL, "/")
+	apiURL = strings.TrimSuffix(strings.TrimSpace(apiURL), "/")
 	if maxConnsPerHost < 20 {
 		maxConnsPerHost = 20
 	}
@@ -473,30 +507,87 @@ func (c *Client) CreateAlbum(ctx context.Context, name string) (*Album, error) {
 	return &album, err
 }
 
-func (c *Client) AddAssetsToAlbum(ctx context.Context, albumId string, assetIds []string) error {
+// AlbumMembershipError reports unresolved asset IDs after all possible batches
+// have been sent. Callers can retry those IDs without resending successful adds.
+type AlbumMembershipError struct {
+	Pending []string
+	err     error
+}
+
+func (e *AlbumMembershipError) Error() string { return e.err.Error() }
+func (e *AlbumMembershipError) Unwrap() error { return e.err }
+
+func (c *Client) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error {
 	const batchSize = 100
-	for i := 0; i < len(assetIds); i += batchSize {
+	var pending []string
+	var firstErr error
+	for i := 0; i < len(assetIDs); i += batchSize {
 		if err := ctx.Err(); err != nil {
-			return err
+			firstErr = err
+			pending = append(pending, assetIDs[i:]...)
+			break
 		}
-
-		end := i + batchSize
-		if end > len(assetIds) {
-			end = len(assetIds)
+		chunk := assetIDs[i:min(i+batchSize, len(assetIDs))]
+		failed, err := c.addAssetBatch(ctx, albumID, chunk)
+		pending = append(pending, failed...)
+		if firstErr == nil {
+			firstErr = err
 		}
-
-		chunk := assetIds[i:end]
-		payload := map[string]interface{}{"ids": chunk}
-		jsonPayload, err := json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("failed to marshal add assets payload: %w", err)
-		}
-		_, err = c.request(ctx, "PUT", fmt.Sprintf("albums/%s/assets", albumId), jsonPayload, "")
-		if err != nil {
-			return err
+	}
+	if len(pending) > 0 {
+		return &AlbumMembershipError{
+			Pending: pending,
+			err:     fmt.Errorf("Immich album %s membership failed for %d assets: %w", albumID, len(pending), firstErr),
 		}
 	}
 	return nil
+}
+
+func (c *Client) addAssetBatch(ctx context.Context, albumID string, ids []string) ([]string, error) {
+	data, err := json.Marshal(map[string][]string{"ids": ids})
+	if err != nil {
+		return ids, err
+	}
+	body, err := c.request(ctx, "PUT", fmt.Sprintf("albums/%s/assets", albumID), data, "")
+	if err != nil {
+		return ids, err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, nil // older servers may return no per-asset results
+	}
+	var results []struct {
+		ID      string `json:"id"`
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &results); err != nil {
+		return ids, fmt.Errorf("invalid Immich album membership response: %w", err)
+	}
+	completed := make(map[string]bool, len(results))
+	rejected := make(map[string]string)
+	for _, result := range results {
+		if result.Success || result.Error == "duplicate" {
+			completed[result.ID] = true
+		} else {
+			rejected[result.ID] = result.Error
+		}
+	}
+	var failed []string
+	var firstErr error
+	for _, id := range ids {
+		if completed[id] {
+			continue
+		}
+		failed = append(failed, id)
+		if firstErr == nil {
+			if reason, found := rejected[id]; found {
+				firstErr = fmt.Errorf("Immich rejected asset %s (%s)", id, reason)
+			} else {
+				firstErr = fmt.Errorf("Immich returned no membership result for asset %s", id)
+			}
+		}
+	}
+	return failed, firstErr
 }
 
 // UploadAsset uploads a file to Immich with automatic retry on transient errors
@@ -733,13 +824,13 @@ type assetSearchResponse struct {
 // SearchAssets fetches the assets uploaded by this tool. Immich v3 removed
 // deviceId from the search API, so it first tries the filename filter
 // ("gp_...") and falls back to the legacy deviceId search for older servers.
-func (c *Client) SearchAssets(ctx context.Context, deviceId string) (*AssetIndex, error) {
-	index, filtered, err := c.searchAssetsFiltered(ctx)
+func (c *Client) SearchAssets(ctx context.Context, deviceId, ownerID string) (*AssetIndex, error) {
+	index, filtered, err := c.searchAssetsFiltered(ctx, ownerID)
 	if err == nil && filtered {
 		return index, nil
 	}
 
-	legacy, legacyErr := c.searchAssetsLegacy(ctx, deviceId)
+	legacy, legacyErr := c.searchAssetsLegacy(ctx, deviceId, ownerID)
 	if legacyErr == nil {
 		return legacy, nil
 	}
@@ -752,7 +843,7 @@ func (c *Client) SearchAssets(ctx context.Context, deviceId string) (*AssetIndex
 // searchAssetsFiltered uses the Immich v3.2+ metadata filter. The bool result
 // reports whether the server honoured the filter; older servers ignore it and
 // return the whole library, in which case the caller must use the legacy path.
-func (c *Client) searchAssetsFiltered(ctx context.Context) (*AssetIndex, bool, error) {
+func (c *Client) searchAssetsFiltered(ctx context.Context, ownerID string) (*AssetIndex, bool, error) {
 	index := NewAssetIndex()
 	cursor := ""
 
@@ -796,6 +887,9 @@ func (c *Client) searchAssetsFiltered(ctx context.Context) (*AssetIndex, bool, e
 		}
 
 		for _, asset := range resp.Assets.Items {
+			if ownerID != "" && asset.OwnerID != "" && asset.OwnerID != ownerID {
+				continue
+			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
 		}
@@ -816,7 +910,7 @@ func (c *Client) searchAssetsFiltered(ctx context.Context) (*AssetIndex, bool, e
 }
 
 // searchAssetsLegacy uses the pre-v3 deviceId filter with page pagination.
-func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId string) (*AssetIndex, error) {
+func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId, ownerID string) (*AssetIndex, error) {
 	index := NewAssetIndex()
 	page := 1
 	const pageSize = 1000
@@ -857,6 +951,9 @@ func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId string) (*Asse
 		}
 
 		for _, asset := range resp.Assets.Items {
+			if ownerID != "" && asset.OwnerID != "" && asset.OwnerID != ownerID {
+				continue
+			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
 		}
@@ -876,6 +973,7 @@ func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId string) (*Asse
 
 // Asset is the subset of an Immich asset needed for description updates.
 type Asset struct {
+	IsTrashed        bool      `json:"isTrashed"`
 	Id               string    `json:"id"`
 	OriginalFileName string    `json:"originalFileName"`
 	Type             string    `json:"type"`

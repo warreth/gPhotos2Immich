@@ -46,9 +46,10 @@ type ImmichAlbums interface {
 
 // Club is one Immich album offered in the UI.
 type Club struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Items int    `json:"items"`
+	Shared bool   `json:"shared,omitempty"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Items  int    `json:"items"`
 }
 
 // AccountStatus is what the UI shows for the Google account.

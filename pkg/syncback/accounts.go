@@ -261,10 +261,22 @@ func (s *Service) primaryAccountEmail(email string) bool {
 // AccountMappings lists every configured mapping with its live status.
 func (s *Service) AccountMappings(ctx context.Context) []AccountMappingStatus {
 	accounts, _ := s.accountsSnapshot()
+	return s.accountMappings(ctx, s.immichURL, accounts)
+}
+
+// AccountMappingsForConfig polls the keys and endpoint from one config snapshot.
+func (s *Service) AccountMappingsForConfig(ctx context.Context, cfg *config.Config) []AccountMappingStatus {
+	if cfg == nil {
+		return s.AccountMappings(ctx)
+	}
+	return s.accountMappings(ctx, cfg.ApiURL, cfg.Accounts)
+}
+
+func (s *Service) accountMappings(ctx context.Context, apiURL string, accounts []config.AccountMapping) []AccountMappingStatus {
 	googleAccounts, googleErr := s.googleAccountList(ctx)
 	out := make([]AccountMappingStatus, 0, len(accounts))
 	for _, acc := range accounts {
-		out = append(out, s.accountMappingStatus(ctx, acc, googleAccounts, googleErr))
+		out = append(out, s.accountMappingStatus(ctx, apiURL, acc, googleAccounts, googleErr))
 	}
 	return out
 }
@@ -311,7 +323,7 @@ func (s *Service) googleAccountList(ctx context.Context) ([]string, error) {
 }
 
 // accountMappingStatus collects the live status of one mapping.
-func (s *Service) accountMappingStatus(ctx context.Context, acc config.AccountMapping, googleAccounts []string, googleErr error) AccountMappingStatus {
+func (s *Service) accountMappingStatus(ctx context.Context, apiURL string, acc config.AccountMapping, googleAccounts []string, googleErr error) AccountMappingStatus {
 	status := AccountMappingStatus{
 		AccountMapping: acc,
 		CookiesFile:    s.accountCookiesPath(acc),
@@ -328,7 +340,7 @@ func (s *Service) accountMappingStatus(ctx context.Context, acc config.AccountMa
 	}
 
 	if acc.ImmichAPIKey != "" {
-		if _, name, err := s.testImmichKey(ctx, acc.ImmichAPIKey); err != nil {
+		if _, name, err := testImmichKeyAt(ctx, apiURL, acc.ImmichAPIKey); err != nil {
 			status.ImmichError = err.Error()
 		} else {
 			status.ImmichKeyOK = true
@@ -500,7 +512,7 @@ func (s *Service) SaveAccount(ctx context.Context, in AccountInput) (AccountMapp
 	s.SetAccounts(updated, strict)
 
 	googleAccounts, googleErr := s.googleAccountList(ctx)
-	return s.accountMappingStatus(ctx, acc, googleAccounts, googleErr), nil
+	return s.accountMappingStatus(ctx, s.immichURL, acc, googleAccounts, googleErr), nil
 }
 
 // DeleteAccount removes one mapping. Google credentials and cookies are left
@@ -611,11 +623,15 @@ func (s *Service) knownImmichUsers(ctx context.Context, cfg *config.Config) ([]i
 
 // testImmichKey verifies an Immich API key and returns the user it belongs to.
 func (s *Service) testImmichKey(ctx context.Context, apiKey string) (string, string, error) {
+	return testImmichKeyAt(ctx, s.immichURL, apiKey)
+}
+
+func testImmichKeyAt(ctx context.Context, apiURL, apiKey string) (string, string, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
 		return "", "", fmt.Errorf("an Immich API key is required")
 	}
-	apiURL := strings.TrimSpace(s.immichURL)
+	apiURL = strings.TrimSpace(apiURL)
 	if apiURL == "" {
 		return "", "", fmt.Errorf("the Immich URL is not configured for account testing")
 	}

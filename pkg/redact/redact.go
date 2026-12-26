@@ -35,11 +35,11 @@ var (
 	// the host that served it.
 	sharePathRe = regexp.MustCompile(`(?i)(/share/)[^\s"'<>/?#]+`)
 	// albumPathRe masks a Google Photos private album URL.
-	albumPathRe = regexp.MustCompile(`(?i)(https?://photos\.google\.com/album/)[^\s"'<>]+`)
+	albumPathRe = regexp.MustCompile(`(?i)(https?://photos\.google\.com(?::[0-9]+)?/album/)[^\s"'<>]+`)
 	// shortShareRe masks the token in a photos.app.goo.gl short link.
-	shortShareRe = regexp.MustCompile(`(?i)(https?://photos\.app\.goo\.gl/)[^\s"'<>]+`)
+	shortShareRe = regexp.MustCompile(`(?i)(https?://photos\.app\.goo\.gl(?::[0-9]+)?/)[^\s"'<>]+`)
 	// userContentRe masks signed Google CDN URLs, whose path is the credential.
-	userContentRe = regexp.MustCompile(`(?i)(https?://[a-z0-9.-]*googleusercontent\.com/)[^\s"'<>]+`)
+	userContentRe = regexp.MustCompile(`(?i)(https?://[a-z0-9.-]*googleusercontent\.com(?::[0-9]+)?/)[^\s"'<>]+`)
 	// userinfoRe masks credentials embedded in a URL authority.
 	userinfoRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/@\s"'<>]+@`)
 )
@@ -91,7 +91,16 @@ func SetSecrets(values []string) {
 // String returns value with registered secrets and access-bearing URL
 // parameters replaced. When LOG_SECRETS=show is set it returns value as-is.
 func String(value string) string {
-	if value == "" || Show() {
+	if Show() {
+		return value
+	}
+	return SensitiveString(value)
+}
+
+// SensitiveString always redacts secrets from exportable activity data,
+// regardless of LOG_SECRETS.
+func SensitiveString(value string) string {
+	if value == "" {
 		return value
 	}
 

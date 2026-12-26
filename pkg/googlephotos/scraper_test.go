@@ -1,6 +1,12 @@
 package googlephotos
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+)
 
 func TestIsLikelyLivePhotoSidecar(t *testing.T) {
 	marker := []byte("com.apple.quicktime.content.identifier")
@@ -30,4 +36,27 @@ func TestIsLikelyLivePhotoSidecar(t *testing.T) {
 			t.Fatal("ordinary video without Apple Live Photo metadata was misclassified")
 		}
 	})
+}
+
+func TestScrapeAlbumReportsFailedContinuation(t *testing.T) {
+	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `AF_initDataCallback({key:'ds:1',data:[null,[["item",["https://lh3.googleusercontent.com/item",1,1]]],"continuation"]});`)
+	}))
+	album, err := ScrapeAlbum(context.Background(), client, "https://photos.google.com/share/test-album")
+	if album != nil || err == nil || !strings.Contains(err.Error(), "page 2") {
+		t.Fatalf("album = %v, error = %v, want an incomplete album error", album, err)
+	}
+}
+
+func TestReadBoundedRejectsOversizedPage(t *testing.T) {
+	if _, err := readBounded(strings.NewReader("abc"), 2, fmt.Errorf("too big")); err == nil {
+		t.Fatal("expected size error")
+	}
+	if body, err := readBounded(strings.NewReader("ab"), 2, fmt.Errorf("too big")); err != nil || string(body) != "ab" {
+		t.Fatalf("body at limit = %q, %v", body, err)
+	}
 }

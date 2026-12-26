@@ -229,9 +229,11 @@ Changing the default import account restarts the app because the connection key 
 
 A pasted `oauth_token` is stored by `gotohp-cli` in `googleUpload.gotohpConfig`, and a pasted `cookies.txt` is stored with mode 0600. The Web UI never shows those values again. Account Immich API keys live in `config.json`, so keep that file private.
 
+Large media downloads stay in memory when they fit within the lower of the container/process RAM limit and currently available RAM, and automatically spill to temporary files under `<dataDir>/tmp` (cleaned up on startup and after each upload) only when needed to avoid OOM kills. Uploads to Immich stream from memory or disk without an overall 120-second timeout.
+
 ### Reset accounts
 
-**Reset accounts** clears every account, Immich API key, Google credential, cookie file, notification target, ntfy token, and Immich album ID. Album URLs, names, and sync intervals stay. The app returns to the first-run setup. Photos already imported into Immich are not deleted.
+**Reset accounts** clears every account, Immich API key, Google credential, cookie file, notification target, ntfy token, and Immich album ID. Album URLs, names, and sync intervals stay. Reset removes the default and generated credential files; custom credential paths are disconnected and left on disk. The app returns to the first-run setup. Photos already imported into Immich are not deleted.
 
 Use it when you want a clean configuration without deleting your album links one by one. The reset also turns off Google upload for every album, because no Google account remains.
 

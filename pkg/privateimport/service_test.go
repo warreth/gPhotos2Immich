@@ -15,6 +15,7 @@ import (
 type fakeWeb struct {
 	albums      []gphotosweb.Album
 	items       []gphotosweb.MediaItem
+	listErr     error
 	infos       map[string]gphotosweb.MediaInfo
 	downloads   map[string][]byte
 	downloadErr map[string]error
@@ -26,7 +27,7 @@ func (f *fakeWeb) ListAlbums(context.Context) ([]gphotosweb.Album, error) {
 }
 
 func (f *fakeWeb) ListAlbumItems(context.Context, string) ([]gphotosweb.MediaItem, error) {
-	return f.items, nil
+	return f.items, f.listErr
 }
 
 func (f *fakeWeb) DownloadMediaToFile(ctx context.Context, mediaKey, destPath string) (gphotosweb.MediaInfo, error) {
@@ -296,4 +297,19 @@ func TestManagerCancel(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("import did not stop after cancel")
+}
+
+func TestImportUnavailableSourceCreatesNoDestination(t *testing.T) {
+	target := &fakeImmich{}
+	service := &Service{
+		Web:    &fakeWeb{listErr: errors.New("no active Google session")},
+		Immich: target,
+		State:  &fakeState{},
+	}
+	if _, err := service.Import(context.Background(), Request{AlbumKey: "source"}, nil); err == nil {
+		t.Fatal("expected source error")
+	}
+	if target.createdName != "" {
+		t.Fatalf("created destination %q without a source", target.createdName)
+	}
 }

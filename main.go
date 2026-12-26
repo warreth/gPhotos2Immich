@@ -190,8 +190,10 @@ func main() {
 		case <-reloadCh:
 			log.Println("Reloading application...")
 			cancelApp()
+			application.PrivateImport.Close()
 			<-appErrCh // Wait for current instance to shut down gracefully
 		case err := <-appErrCh:
+			application.PrivateImport.Close()
 			if err != nil {
 				log.Printf("Sync error: %v\n", err)
 				if !disableWebUI {
@@ -217,6 +219,7 @@ func main() {
 			}
 		case <-rootCtx.Done():
 			cancelApp()
+			application.PrivateImport.Close()
 			<-appErrCh
 			return
 		}

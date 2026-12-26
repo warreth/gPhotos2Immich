@@ -725,6 +725,7 @@ func TestHandleSetupAccountReusesSameUser(t *testing.T) {
 
 func TestHandleResetAccounts(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	configPath := filepath.Join(dir, "config.json")
 	gotohpPath := filepath.Join(dir, "gotohp.config")
 	cookiesPath := filepath.Join(dir, "web-cookies.txt")
@@ -800,8 +801,8 @@ func TestHandleResetAccounts(t *testing.T) {
 	if reset.GoogleUpload.Enabled {
 		t.Fatal("googleUpload.enabled must be cleared")
 	}
-	if reset.GoogleUpload.GotohpConfig != gotohpPath || reset.GoogleUpload.WebCookiesFile != cookiesPath {
-		t.Fatalf("credential paths were not preserved: %#v", reset.GoogleUpload)
+	if reset.GoogleUpload.GotohpConfig == gotohpPath || reset.GoogleUpload.WebCookiesFile == cookiesPath {
+		t.Fatalf("external credential paths were retained: %#v", reset.GoogleUpload)
 	}
 	if len(reset.GooglePhotos) != 1 {
 		t.Fatalf("albums = %#v", reset.GooglePhotos)
@@ -821,11 +822,37 @@ func TestHandleResetAccounts(t *testing.T) {
 	}
 
 	for _, path := range []string{gotohpPath, cookiesPath, accountCookiesPath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("credential file %s was not removed: %v", path, err)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("external file %s was removed: %v", path, err)
 		}
 	}
 	if _, err := os.Stat(statePath); err != nil {
 		t.Fatalf("sync state must be preserved: %v", err)
+	}
+}
+
+func TestRemovingDefaultAccountClearsItsMirroredKey(t *testing.T) {
+	s, _, filename := newAccountsTestServer(t, config.Config{
+		ApiURL:               "https://immich.example.test/api",
+		ApiKey:               "first-key",
+		DefaultImportAccount: "first",
+		Accounts: []config.AccountMapping{
+			{ID: "first", ImmichUserID: "first", ImmichAPIKey: "first-key"},
+			{ID: "second", ImmichUserID: "second", ImmichAPIKey: "second-key"},
+		},
+	})
+	if err := s.persistAccounts([]config.AccountMapping{{ID: "second", ImmichUserID: "second", ImmichAPIKey: "second-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readSavedConfig(t, filename)
+	if cfg.ApiKey != "second-key" || cfg.DefaultImportAccount != "second" {
+		t.Fatalf("removed first account still has a mirror or default: %+v", cfg.Accounts)
+	}
+	if err := s.persistAccounts(nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg = readSavedConfig(t, filename)
+	if cfg.ApiKey != "" || cfg.DefaultImportAccount != "" {
+		t.Fatal("removed final account still has a mirror or default")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -52,16 +53,30 @@ func (s *Server) handleImmichUsers(w http.ResponseWriter, r *http.Request) {
 
 // handleAccounts manages the Immich user to Google account mappings.
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
-	sb := s.syncBack()
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 
-	switch r.Method {
-	case http.MethodGet:
+	if r.Method == http.MethodGet {
+		// First access can migrate a legacy connection profile.
+		write := r.Clone(r.Context())
+		write.Method = http.MethodPost
+		if err := http.NewCrossOriginProtection().Check(write); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 		s.migrateLegacyPrimary(ctx)
-		json.NewEncoder(w).Encode(accountsResponse(ctx, sb, s.configPath))
+		s.mu.Lock()
+		sb := s.SyncBack
+		cfg, _ := config.ReadConfig(s.configPath)
+		s.mu.Unlock()
+		json.NewEncoder(w).Encode(accountsResponse(ctx, sb, cfg))
+		return
+	}
 
+	sb := s.syncBack()
+	switch r.Method {
 	case http.MethodPost:
 		if sb == nil {
 			http.Error(w, "Accounts are not available until the connection is configured", http.StatusServiceUnavailable)
@@ -85,9 +100,12 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Could not save accounts: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.mu.Lock()
 		s.notifyConfigChange()
+		cfg, _ := config.ReadConfig(s.configPath)
+		s.mu.Unlock()
 
-		resp := accountsResponse(ctx, sb, s.configPath)
+		resp := accountsResponse(ctx, sb, cfg)
 		resp["account"] = saved
 		json.NewEncoder(w).Encode(resp)
 
@@ -117,9 +135,12 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Could not save accounts: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.mu.Lock()
 		s.notifyConfigChange()
+		cfg, _ := config.ReadConfig(s.configPath)
+		s.mu.Unlock()
 
-		json.NewEncoder(w).Encode(accountsResponse(ctx, sb, s.configPath))
+		json.NewEncoder(w).Encode(accountsResponse(ctx, sb, cfg))
 
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -131,7 +152,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 // connection; create or update that user's mapping and make it the default
 // import account. It runs at most once per legacy key.
 func (s *Server) migrateLegacyPrimary(ctx context.Context) {
-	cfg, err := config.ReadConfig(s.configPath)
+	cfg, revision, err := s.ReadConfig()
 	if err != nil || cfg == nil {
 		return
 	}
@@ -146,6 +167,11 @@ func (s *Server) migrateLegacyPrimary(ctx context.Context) {
 	}
 	id, name, err := immich.NewClient(cfg.ApiURL, key, 1).GetUserOnce(ctx)
 	if err != nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if revision != s.configRevision {
 		return
 	}
 	accounts := append([]config.AccountMapping(nil), cfg.Accounts...)
@@ -178,7 +204,7 @@ func (s *Server) migrateLegacyPrimary(ctx context.Context) {
 			}
 		}
 	}
-	if err := s.persistAccounts(accounts); err != nil {
+	if err := s.persistAccountsLocked(accounts); err != nil {
 		return
 	}
 	if s.SyncBack != nil {
@@ -190,8 +216,7 @@ func (s *Server) migrateLegacyPrimary(ctx context.Context) {
 // accountsResponse collects the live account status, the two independent
 // defaults and the Immich URL. Without a running service it reports the stored
 // accounts so a first-run page can still render.
-func accountsResponse(ctx context.Context, sb *syncback.Service, configPath string) map[string]interface{} {
-	cfg, _ := config.ReadConfig(configPath)
+func accountsResponse(ctx context.Context, sb *syncback.Service, cfg *config.Config) map[string]interface{} {
 	defaults := map[string]string{"importAccount": "", "googleAccount": ""}
 	immichURL := ""
 	resp := map[string]interface{}{
@@ -216,7 +241,9 @@ func accountsResponse(ctx context.Context, sb *syncback.Service, configPath stri
 		return resp
 	}
 	resp["primary"] = sb.PrimaryStatus(ctx, cfg)
-	resp["accounts"] = sb.AccountMappings(ctx)
+	if cfg != nil {
+		resp["accounts"] = sb.AccountMappingsForConfig(ctx, cfg)
+	}
 	resp["routing"] = sb.RoutingPreview(ctx, cfg)
 	return resp
 }
@@ -291,7 +318,9 @@ func (s *Server) handlePrimaryProfile(w http.ResponseWriter, r *http.Request) {
 	cachedImmichUserMu.Lock()
 	cachedImmichUser = ""
 	cachedImmichUserMu.Unlock()
+	s.mu.Lock()
 	s.notifyConfigChange()
+	s.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
@@ -379,7 +408,10 @@ func accountIDFromRequest(r *http.Request) (string, error) {
 func (s *Server) persistAccounts(accounts []config.AccountMapping) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.persistAccountsLocked(accounts)
+}
 
+func (s *Server) persistAccountsLocked(accounts []config.AccountMapping) error {
 	existingContent, _ := os.ReadFile(s.configPath)
 	var existingMap map[string]interface{}
 	if len(existingContent) > 0 {
@@ -398,7 +430,9 @@ func (s *Server) persistAccounts(accounts []config.AccountMapping) error {
 	if len(existingContent) > 0 {
 		_ = json.Unmarshal(existingContent, &cfg)
 	}
+	previousAccounts := cfg.Accounts
 	cfg.Accounts = normalized
+	clearRemovedMirror(&cfg, previousAccounts)
 	cfg.ApplyDefaults()
 	writeAccountDefaults(existingMap, &cfg)
 
@@ -407,6 +441,25 @@ func (s *Server) persistAccounts(accounts []config.AccountMapping) error {
 		return err
 	}
 	return writeConfigFile(s.configPath, outBytes)
+}
+
+// A legacy key without an original account still needs migration. A mirror
+// of a removed or changed account must never become a new legacy profile.
+func clearRemovedMirror(cfg *config.Config, previousAccounts []config.AccountMapping) {
+	if cfg.ApiKey == "" {
+		return
+	}
+	for _, acc := range cfg.Accounts {
+		if strings.TrimSpace(acc.ImmichAPIKey) == strings.TrimSpace(cfg.ApiKey) {
+			return
+		}
+	}
+	for _, acc := range previousAccounts {
+		if strings.TrimSpace(acc.ImmichAPIKey) == strings.TrimSpace(cfg.ApiKey) {
+			cfg.ApiKey = ""
+			return
+		}
+	}
 }
 
 // writeAccountDefaults stores the account list with its derived defaults and
@@ -597,12 +650,13 @@ func (s *Server) handleResetAccounts(w http.ResponseWriter, r *http.Request) {
 		existingMap = make(map[string]interface{})
 	}
 
-	// Collect the credential paths before the account list is cleared.
-	credentialFiles := []string{cfg.EffectiveGotohpConfig()}
-	if path := strings.TrimSpace(cfg.GoogleUpload.WebCookiesFile); path != "" {
-		credentialFiles = append(credentialFiles, path)
+	// Never remove a custom credential path provided by the account or config document.
+	credentialFiles := []string{
+		(&config.Config{}).EffectiveGotohpConfig(),
+		(&config.Config{}).EffectiveWebCookiesFile(),
 	}
 	for _, acc := range cfg.Accounts {
+		acc.WebCookiesFile = ""
 		credentialFiles = append(credentialFiles, config.EffectiveAccountCookiesFile(acc))
 	}
 
@@ -614,6 +668,8 @@ func (s *Server) handleResetAccounts(w http.ResponseWriter, r *http.Request) {
 	cfg.Notifications.ImmichAccountID = ""
 	cfg.Notifications.Ntfy.Token = ""
 	cfg.GoogleUpload.Enabled = false
+	cfg.GoogleUpload.GotohpConfig = ""
+	cfg.GoogleUpload.WebCookiesFile = ""
 	for i := range cfg.GooglePhotos {
 		cfg.GooglePhotos[i].ImmichAlbumID = ""
 		cfg.GooglePhotos[i].ImmichAccountID = ""
@@ -641,13 +697,18 @@ func (s *Server) handleResetAccounts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.PrivateImport != nil {
+		s.PrivateImport.Cancel()
+	}
+	s.SyncBack, s.PrivateImport = nil, nil
+	cachedImmichUserMu.Lock()
+	cachedImmichUser = ""
+	cachedImmichUserMu.Unlock()
+
 	// Credentials go last, so a failed config write never strands a config that
 	// still points at a deleted session.
 	for _, path := range credentialFiles {
-		path = strings.TrimSpace(path)
-		if path == "" {
-			continue
-		}
+		path = filepath.Clean(path)
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			fmt.Printf("Could not remove credential file %s: %v\n", path, err)
 		}
@@ -655,17 +716,13 @@ func (s *Server) handleResetAccounts(w http.ResponseWriter, r *http.Request) {
 
 	s.notifyConfigChange()
 
-	// The reset config is not valid yet, so OnConfigChange will not rebuild
-	// the service. Clear the live mappings directly so the page reflects it.
-	if sb := s.SyncBack; sb != nil {
-		sb.SetAccounts(nil, false)
-	}
-
 	w.Write([]byte(`{"status":"ok"}`))
 }
 
-// notifyConfigChange rebuilds the runtime services with the new configuration.
+// notifyConfigChange bumps the config revision and triggers an asynchronous
+// reload so s.mu is never held across shutdown or blocking work.
 func (s *Server) notifyConfigChange() {
+	s.configRevision++
 	if s.OnConfigChange != nil {
 		go s.OnConfigChange()
 	}

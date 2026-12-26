@@ -712,8 +712,10 @@ func (c *Config) ValidateSettings() error {
 			return fmt.Errorf("googlePhotos[%d].url is required", i)
 		}
 		if gp.SyncInterval != "" {
-			if _, err := time.ParseDuration(gp.SyncInterval); err != nil {
+			if interval, err := time.ParseDuration(gp.SyncInterval); err != nil {
 				return fmt.Errorf("googlePhotos[%d].syncInterval %q is invalid: %w", i, gp.SyncInterval, err)
+			} else if interval < 0 {
+				return fmt.Errorf("googlePhotos[%d].syncInterval cannot be negative", i)
 			}
 		}
 		if gp.UploadToGoogle && gp.ImmichAlbumID == "" {

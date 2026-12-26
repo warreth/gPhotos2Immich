@@ -39,9 +39,10 @@ func (l immichAlbumLister) Albums(ctx context.Context) ([]syncback.Club, error) 
 	out := make([]syncback.Club, 0, len(albums))
 	for _, album := range albums {
 		out = append(out, syncback.Club{
-			ID:    album.Id,
-			Name:  album.AlbumName,
-			Items: len(album.Assets),
+			ID:     album.Id,
+			Name:   album.AlbumName,
+			Items:  max(album.AssetCount, len(album.Assets)),
+			Shared: album.Shared,
 		})
 	}
 	return out, nil

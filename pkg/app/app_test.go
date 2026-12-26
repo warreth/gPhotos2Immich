@@ -191,7 +191,7 @@ func TestResolveStateAsset(t *testing.T) {
 
 	t.Run("no state entry", func(t *testing.T) {
 		app := newApp(t, "safe")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateNone {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, global()); action != stateNone {
 			t.Fatalf("expected stateNone, got %v", action)
 		}
 	})
@@ -200,7 +200,7 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "img1")
 		idx := global(struct{ id, name, typ string }{"img1", "gp_x.jpg", "IMAGE"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, idx)
 		if action != stateUse || id != "img1" {
 			t.Fatalf("expected stateUse img1, got %v %q", action, id)
 		}
@@ -209,7 +209,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("deleted asset is skipped in safe mode", func(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "gone")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateSkip {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, global()); action != stateSkip {
 			t.Fatalf("expected stateSkip, got %v", action)
 		}
 	})
@@ -218,7 +218,7 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "gone")
 		idx := global(struct{ id, name, typ string }{"cmp1", "gp_x.cmp.jpg", "IMAGE"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, idx)
 		if action != stateUse || id != "cmp1" {
 			t.Fatalf("expected adopted cmp1, got %v %q", action, id)
 		}
@@ -230,7 +230,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("repair mode reuploads missing asset", func(t *testing.T) {
 		app := newApp(t, "repair")
 		app.State.Set("gp_x", "gone")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateReupload {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, global()); action != stateReupload {
 			t.Fatalf("expected stateReupload, got %v", action)
 		}
 	})
@@ -238,7 +238,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("fast mode trusts state", func(t *testing.T) {
 		app := newApp(t, "fast")
 		app.State.Set("gp_x", "gone")
-		id, action := app.resolveStateAsset("gp_x", false, global())
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, global())
 		if action != stateUse || id != "gone" {
 			t.Fatalf("expected trusted state, got %v %q", action, id)
 		}
@@ -248,7 +248,7 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "vid1")
 		idx := global(struct{ id, name, typ string }{id: "vid1", name: "gp_x.mov", typ: "VIDEO"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, idx)
 		if action != stateReprocess || id != "vid1" {
 			t.Fatalf("expected stateReprocess with vid1, got %v %q", action, id)
 		}
@@ -257,9 +257,39 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("missing global index trusts state", func(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "gone")
-		id, action := app.resolveStateAsset("gp_x", false, nil)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", true, false, nil)
 		if action != stateUse || id != "gone" {
 			t.Fatalf("expected trusted state, got %v %q", action, id)
+		}
+	})
+
+	t.Run("primary owner falls back to legacy key and promotes when verified", func(t *testing.T) {
+		app := newApp(t, "safe")
+		app.State.Set("gp_x", "img1")
+		idx := global(struct{ id, name, typ string }{"img1", "gp_x.jpg", "IMAGE"})
+		id, action := app.resolveStateAsset(app.Config(), "asset/scope/gp_x", "gp_x", true, false, idx)
+		if action != stateUse || id != "img1" {
+			t.Fatalf("expected legacy fallback img1, got %v %q", action, id)
+		}
+		if got, ok := app.State.Get("asset/scope/gp_x"); !ok || got != "img1" {
+			t.Fatalf("expected scoped key promoted to img1, got %q (%v)", got, ok)
+		}
+	})
+
+	t.Run("secondary owner ignores legacy key", func(t *testing.T) {
+		app := newApp(t, "safe")
+		app.State.Set("gp_x", "img1")
+		idx := global(struct{ id, name, typ string }{"img1", "gp_x.jpg", "IMAGE"})
+		if _, action := app.resolveStateAsset(app.Config(), "asset/other/gp_x", "gp_x", false, false, idx); action != stateNone {
+			t.Fatalf("secondary owner must ignore legacy key, got %v", action)
+		}
+	})
+
+	t.Run("primary owner skips deleted legacy asset in safe mode", func(t *testing.T) {
+		app := newApp(t, "safe")
+		app.State.Set("gp_x", "deleted-id")
+		if _, action := app.resolveStateAsset(app.Config(), "asset/scope/gp_x", "gp_x", true, false, global()); action != stateSkip {
+			t.Fatalf("deleted legacy asset must stay skipped in safe mode, got %v", action)
 		}
 	})
 }
@@ -296,6 +326,7 @@ func TestApplyDescriptionUpdateWaitsForMetadata(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	app.applyDescriptionUpdate(ctx, descriptionUpdate{
+		client:          app.Client,
 		assetID:         "a1",
 		description:     "Photographer: Alice",
 		waitForMetadata: true,
@@ -331,6 +362,7 @@ func TestApplyDescriptionUpdateLeavesUserCaption(t *testing.T) {
 
 	app := newTestApp(t, server.URL)
 	app.applyDescriptionUpdate(context.Background(), descriptionUpdate{
+		client:      app.Client,
 		assetID:     "a1",
 		description: "Photographer: Alice",
 	})
@@ -370,21 +402,28 @@ func TestImmichClientForSelectsAlbumAccount(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		account  string
-		wantKey  string
-		wantSame bool
+		name      string
+		account   string
+		wantKey   string
+		wantSame  bool
+		wantError bool
 	}{
 		{name: "no album account keeps the primary client", wantSame: true},
 		{name: "mapping id", account: "acc-1", wantKey: "key-1"},
 		{name: "immich user id", account: "owner-1", wantKey: "key-1"},
 		{name: "trimmed and case insensitive", account: " ACC-1 ", wantKey: "key-1"},
-		{name: "mapping without a key keeps the primary client", account: "acc-2", wantSame: true},
-		{name: "unknown mapping keeps the primary client", account: "missing", wantSame: true},
+		{name: "mapping without a key fails", account: "acc-2", wantError: true},
+		{name: "unknown mapping fails", account: "missing", wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := app.immichClientFor(config.GooglePhotosConfig{ImmichAccountID: tt.account})
+			got, err := app.immichClientFor(app.Config(), config.GooglePhotosConfig{ImmichAccountID: tt.account})
+			if (err != nil) != tt.wantError {
+				t.Fatalf("client error = %v, want error %v", err, tt.wantError)
+			}
+			if tt.wantError {
+				return
+			}
 			if tt.wantSame {
 				if got != primary {
 					t.Fatalf("expected the primary client, got %#v", got)
@@ -398,10 +437,6 @@ func TestImmichClientForSelectsAlbumAccount(t *testing.T) {
 				t.Fatalf("client = %q %q", got.APIURL, got.APIKey)
 			}
 		})
-	}
-
-	if got := (&App{}).immichClientFor(config.GooglePhotosConfig{ImmichAccountID: "acc-1"}); got != nil {
-		t.Fatalf("without configuration there is no client, got %#v", got)
 	}
 }
 
@@ -424,7 +459,10 @@ func TestPrefetchAlbumAssetsUsesGivenClient(t *testing.T) {
 	app := newTestApp(t, server.URL)
 	albumClient := immich.NewClient(server.URL, "album-key", 1)
 
-	index := app.prefetchAlbumAssets(context.Background(), "album-1", app.Logger, albumClient)
+	index, err := app.prefetchAlbumAssets(context.Background(), "album-1", &importOwner{client: albumClient})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if index.Count != 2 {
 		t.Fatalf("index count = %d", index.Count)
 	}
@@ -449,7 +487,10 @@ func TestResolveAlbumIDCreatesWithGivenClient(t *testing.T) {
 	app := newTestApp(t, server.URL)
 	albumClient := immich.NewClient(server.URL, "album-key", 1)
 
-	id := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "Album", nil, app.Logger, albumClient)
+	id, err := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "Album", app.Logger, &importOwner{client: albumClient})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if id != "new-album" {
 		t.Fatalf("album id = %q", id)
 	}
@@ -459,7 +500,9 @@ func TestResolveAlbumIDCreatesWithGivenClient(t *testing.T) {
 
 	// A configured album id never calls Immich.
 	keys = nil
-	app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{ImmichAlbumID: "album-9"}, "Album", nil, app.Logger, albumClient)
+	if _, err := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{ImmichAlbumID: "album-9"}, "Album", app.Logger, &importOwner{client: albumClient}); err != nil {
+		t.Fatal(err)
+	}
 	if len(keys) != 0 {
 		t.Fatalf("keys = %#v", keys)
 	}
@@ -480,7 +523,10 @@ func TestResolveAlbumIDMatchesCaseInsensitively(t *testing.T) {
 		{Id: "album-2", AlbumName: "Winter"},
 	}
 
-	id := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "summer 2024", cache, app.Logger, albumClient)
+	id, err := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "summer 2024", app.Logger, &importOwner{client: albumClient, albums: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if id != "album-1" {
 		t.Fatalf("album id = %q, want the cached album", id)
 	}
@@ -633,5 +679,38 @@ func TestNewAndUpdateConfigRegisterSecrets(t *testing.T) {
 	application.UpdateConfig(rotated)
 	if got := redact.String("rotated-secret-key"); strings.Contains(got, "rotated-secret-key") {
 		t.Fatalf("UpdateConfig() did not register the rotated key: %q", got)
+	}
+}
+
+func TestImportMembershipUsesSelectedAccountAndReportsFailure(t *testing.T) {
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/albums/target":
+			fmt.Fprint(w, `{"id":"target","assets":[{"id":"other","type":"IMAGE","originalFileName":"other.jpg"}]}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/albums/target/assets":
+			keys = append(keys, r.Header.Get("x-api-key"))
+			fmt.Fprint(w, `[{"id":"asset-1","success":false,"error":"no_permission"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	application := newTestApp(t, server.URL)
+	index := immich.NewAssetIndex()
+	index.Add("asset-1", "gp_photo.jpg", "IMAGE", "")
+	owner := &importOwner{client: immich.NewClient(server.URL, "selected-key", 1), id: "owner-1", scope: "scope", assets: index}
+	album := &googlephotos.Album{Title: "Holiday", Photos: []googlephotos.Photo{{ID: "photo"}}}
+	ac := config.GooglePhotosConfig{ImmichAlbumID: "target"}
+	result := application.importAlbum(context.Background(), application.Config(), ac, owner, album, application.Logger)
+	if result.Err == nil || !strings.Contains(result.Err.Error(), "membership incomplete") {
+		t.Fatalf("expected incomplete membership, got %+v", result)
+	}
+	if len(keys) != 2 || keys[0] != "selected-key" || keys[1] != "selected-key" {
+		t.Fatalf("expected a retry using the selected account, got %v", keys)
+	}
+	if id, ok := application.State.Get("asset/scope/gp_photo"); !ok || id != "asset-1" {
+		t.Fatalf("membership failure lost dedup ID: %q, %t", id, ok)
 	}
 }

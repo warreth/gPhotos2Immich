@@ -92,6 +92,7 @@ var indexHTML []byte
 type Server struct {
 	configPath     string
 	mu             sync.Mutex
+	configRevision uint64
 	OnConfigChange func()
 	OnSyncTrigger  func()
 	SyncBack       *syncback.Service
@@ -102,7 +103,7 @@ func NewServer(configPath string) *Server {
 	return &Server{configPath: configPath}
 }
 
-func (s *Server) Start(port int) error {
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/config", s.handleConfig)
@@ -130,14 +131,26 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/api/google/private/cancel", s.handlePrivateCancel)
 	mux.HandleFunc("/api/notifications/test", s.handleNotificationTest)
 
+	return http.NewCrossOriginProtection().Handler(mux)
+}
+
+func (s *Server) Start(port int) error {
 	addr := fmt.Sprintf(":%d", port)
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: s.handler(),
 	}
 
 	fmt.Printf("Config Web UI running on http://localhost%s\n", addr)
 	return srv.ListenAndServe()
+}
+
+// ReadConfig reads the configuration with its revision under the writer lock.
+func (s *Server) ReadConfig() (*config.Config, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := config.ReadConfig(s.configPath)
+	return cfg, s.configRevision, err
 }
 
 // SetSyncBack replaces the sync-back service, used after a config reload.
@@ -287,6 +300,7 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Write(content)
 }
 
@@ -381,6 +395,9 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		mergedCfg.Accounts = normalized
 	}
+	if _, accountsChanged := raw["accounts"]; accountsChanged && apiKey == existingCfg.ApiKey {
+		clearRemovedMirror(&mergedCfg, existingCfg.Accounts)
+	}
 	mergedCfg.ApplyDefaults()
 	writeAccountDefaults(existingMap, &mergedCfg)
 
@@ -423,9 +440,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		cachedImmichUserMu.Unlock()
 	}
 
-	if s.OnConfigChange != nil {
-		go s.OnConfigChange()
-	}
+	s.notifyConfigChange()
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status": "ok"}`))

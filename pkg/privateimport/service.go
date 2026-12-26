@@ -81,6 +81,18 @@ func (s *Service) Import(ctx context.Context, req Request, progress func(Summary
 		logger = slog.Default()
 	}
 
+	items, err := s.Web.ListAlbumItems(ctx, albumKey)
+	if err != nil {
+		return summary, fmt.Errorf("list Google Photos album: %w", err)
+	}
+	summary.Total = len(items)
+	if progress != nil {
+		progress(summary)
+	}
+	if len(items) == 0 {
+		return summary, nil
+	}
+
 	albumID := strings.TrimSpace(req.ImmichAlbumID)
 	if albumID == "" {
 		name := strings.TrimSpace(req.ImmichAlbumName)
@@ -95,15 +107,6 @@ func (s *Service) Import(ctx context.Context, req Request, progress func(Summary
 			return summary, fmt.Errorf("create Immich album: %w", err)
 		}
 		albumID = album.Id
-	}
-
-	items, err := s.Web.ListAlbumItems(ctx, albumKey)
-	if err != nil {
-		return summary, fmt.Errorf("list Google Photos album: %w", err)
-	}
-	summary.Total = len(items)
-	if progress != nil {
-		progress(summary)
 	}
 
 	albumDir := filepath.Join(s.StagingRoot, "private-"+sanitize(albumKey))

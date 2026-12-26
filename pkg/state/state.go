@@ -45,22 +45,17 @@ func (s *SyncState) Load() error {
 	return nil
 }
 
-// Save writes the state file to disk (only if dirty)
+// Save writes the state file to disk (only if dirty). The lock is held for
+// the whole write+rename so concurrent album workers cannot race on the same
+// temp file, and dirty is only cleared after rename succeeds.
 func (s *SyncState) Save() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.dirty {
-		s.mu.Unlock()
 		return nil
 	}
-	// Copy data under lock
-	data := make(map[string]string, len(s.assets))
-	for k, v := range s.assets {
-		data[k] = v
-	}
-	s.dirty = false
-	s.mu.Unlock()
 
-	jsonData, err := json.MarshalIndent(data, "", "  ")
+	jsonData, err := json.MarshalIndent(s.assets, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal state: %w", err)
 	}
@@ -78,6 +73,7 @@ func (s *SyncState) Save() error {
 	if err := os.Rename(tmpPath, s.filePath); err != nil {
 		return fmt.Errorf("failed to rename state file: %w", err)
 	}
+	s.dirty = false
 	return nil
 }
 
