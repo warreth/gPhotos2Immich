@@ -82,32 +82,36 @@ func TestDownloadItemMediaVideoWithAppleLivePhotoTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
+	defer media.Close()
 	if media.Kind != "video" {
 		t.Fatalf("expected video, got kind %q", media.Kind)
 	}
 	if media.Ext != ".mov" {
 		t.Fatalf("expected .mov extension, got %q", media.Ext)
 	}
-	if !bytes.Equal(media.Data, appleMOV) {
+	got, err := payloadToBytes(media.Primary)
+	if err != nil || !bytes.Equal(got, appleMOV) {
 		t.Fatal("expected the =dv video bytes as primary data")
 	}
-	if media.VideoData != nil {
+	if media.Video != nil {
 		t.Fatal("a standalone video must not carry a live-photo sidecar")
 	}
 }
 
 // Issue #21 end-to-end: an iPhone HEIC Live Photo must produce a live photo
-// with the HEIC still as primary data, not the .mov clip.
+// with the HEIC still as primary data, not the .mov clip, and fetch =dv once.
 func TestDownloadItemMediaHeicLivePhoto(t *testing.T) {
 	heic := append(ftypBox("heic"), bytes.Repeat([]byte{0x11}, 2048)...)
 	sidecar := videoPayload("qt  ")
 	sidecar = append(sidecar, []byte("com.apple.quicktime.content.identifier")...)
+	var dvHits int
 	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/item=d":
 			w.Header().Set("Content-Type", "image/heif")
 			w.Write(heic)
 		case "/item=dv":
+			dvHits++
 			w.Header().Set("Content-Type", "video/quicktime")
 			w.Write(sidecar)
 		default:
@@ -118,13 +122,17 @@ func TestDownloadItemMediaHeicLivePhoto(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
+	defer media.Close()
+	if dvHits != 1 {
+		t.Fatalf("expected =dv to be fetched once, got %d", dvHits)
+	}
 	if media.Kind != "live" {
 		t.Fatalf("expected live photo, got kind %q", media.Kind)
 	}
-	if !bytes.Equal(media.Data, heic) {
+	if got, _ := payloadToBytes(media.Primary); !bytes.Equal(got, heic) {
 		t.Fatal("expected the HEIC still as primary data")
 	}
-	if !bytes.Equal(media.VideoData, sidecar) {
+	if got, _ := payloadToBytes(media.Video); !bytes.Equal(got, sidecar) {
 		t.Fatal("expected the QuickTime clip as sidecar data")
 	}
 }
@@ -145,6 +153,7 @@ func TestDownloadItemMediaPlainHeic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
+	defer media.Close()
 	if media.Kind != "image" {
 		t.Fatalf("expected image, got kind %q", media.Kind)
 	}
@@ -153,15 +162,18 @@ func TestDownloadItemMediaPlainHeic(t *testing.T) {
 	}
 }
 
-// Plain videos (no apple tags) take the same path and must also stay videos.
+// Plain videos fetch =dv directly once without downloading the =d poster frame.
 func TestDownloadItemMediaPlainVideo(t *testing.T) {
 	mp4 := videoPayload("isom")
+	var dHits, dvHits int
 	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/item=d":
+			dHits++
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(fakeJPEG())
 		case "/item=dv":
+			dvHits++
 			w.Header().Set("Content-Type", "video/mp4")
 			w.Write(mp4)
 		default:
@@ -172,23 +184,57 @@ func TestDownloadItemMediaPlainVideo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
-	if media.Kind != "video" || !bytes.Equal(media.Data, mp4) {
-		t.Fatalf("expected video with raw =dv bytes, got kind %q size %d", media.Kind, len(media.Data))
+	defer media.Close()
+	if dHits != 0 || dvHits != 1 {
+		t.Fatalf("expected =d:0 =dv:1, got =d:%d =dv:%d", dHits, dvHits)
+	}
+	if got, _ := payloadToBytes(media.Primary); media.Kind != "video" || !bytes.Equal(got, mp4) {
+		t.Fatalf("expected video with raw =dv bytes, got kind %q size %d", media.Kind, media.Primary.Size())
+	}
+}
+
+// Large videos exceeding the RAM budget spill to disk cleanly.
+func TestDownloadItemMediaSpillsLargeVideoToDisk(t *testing.T) {
+	mp4 := videoPayload("isom")
+	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/item=dv":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Write(mp4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	client.SetTempDir(t.TempDir())
+	client.SetMemoryBudget(NewFixedMemoryBudget(256))
+
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item", IsVideo: true})
+	if err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	defer media.Close()
+	if !media.Primary.IsFileBacked() {
+		t.Fatal("expected large video to spill to disk")
+	}
+	if got, _ := payloadToBytes(media.Primary); !bytes.Equal(got, mp4) {
+		t.Fatal("spilled video bytes mismatch")
 	}
 }
 
 // Photo items keep live-photo pairing: a real live photo serves its image
-// on =d and the motion video on =dv.
+// on =d and the motion video on =dv, fetching =dv only once.
 func TestDownloadItemMediaLivePhoto(t *testing.T) {
 	jpg := fakeJPEG()
 	sidecar := videoPayload("qt  ")
 	sidecar = append(sidecar, []byte("com.apple.quicktime.still-image-time")...)
+	var dvHits int
 	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/item=d":
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(jpg)
 		case "/item=dv":
+			dvHits++
 			w.Header().Set("Content-Type", "video/quicktime")
 			w.Write(sidecar)
 		default:
@@ -199,13 +245,17 @@ func TestDownloadItemMediaLivePhoto(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
+	defer media.Close()
+	if dvHits != 1 {
+		t.Fatalf("expected =dv to be fetched once, got %d", dvHits)
+	}
 	if media.Kind != "live" {
 		t.Fatalf("expected live photo, got kind %q", media.Kind)
 	}
-	if !bytes.Equal(media.Data, jpg) {
+	if got, _ := payloadToBytes(media.Primary); !bytes.Equal(got, jpg) {
 		t.Fatal("expected the =d image bytes as primary data")
 	}
-	if !bytes.Equal(media.VideoData, sidecar) {
+	if got, _ := payloadToBytes(media.Video); !bytes.Equal(got, sidecar) {
 		t.Fatal("expected the =dv bytes as the live photo video component")
 	}
 }
@@ -225,6 +275,7 @@ func TestDownloadItemMediaPlainImage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
+	defer media.Close()
 	if media.Kind != "image" {
 		t.Fatalf("expected image, got kind %q", media.Kind)
 	}

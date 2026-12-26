@@ -3,10 +3,12 @@ package googlephotos
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
+	"os"
 	"strings"
 	"time"
 )
@@ -21,8 +23,10 @@ const (
 )
 
 type Client struct {
-	client *http.Client
-	logger *slog.Logger
+	client  *http.Client
+	logger  *slog.Logger
+	budget  *MemoryBudget
+	tempDir string
 }
 
 // NewClient creates a Google Photos HTTP client with connection pooling tuned to the given concurrency level
@@ -56,7 +60,43 @@ func NewClient(logger *slog.Logger, maxConnsPerHost int) *Client {
 			Timeout: 0,
 		},
 		logger: logger,
+		budget: NewMemoryBudget(),
 	}
+}
+
+// SetTempDir configures where oversized media payloads spill to disk.
+func (c *Client) SetTempDir(dir string) {
+	if c == nil {
+		return
+	}
+	c.tempDir = strings.TrimSpace(dir)
+}
+
+// SetMemoryBudget replaces the client's RAM budget (used for deterministic tests).
+func (c *Client) SetMemoryBudget(b *MemoryBudget) {
+	if c == nil {
+		return
+	}
+	c.budget = b
+}
+
+func (c *Client) effectiveTempDir() string {
+	if c != nil && c.tempDir != "" {
+		return c.tempDir
+	}
+	return os.TempDir()
+}
+
+func (c *Client) readPayload(resp *http.Response) (*MediaPayload, error) {
+	return c.readPayloadFrom(resp.Body, resp.ContentLength)
+}
+
+func (c *Client) readPayloadFrom(r io.Reader, contentLength int64) (*MediaPayload, error) {
+	var budget *MemoryBudget
+	if c != nil {
+		budget = c.budget
+	}
+	return ReadPayload(r, contentLength, budget, c.effectiveTempDir())
 }
 
 // Get performs a GET request with retry logic

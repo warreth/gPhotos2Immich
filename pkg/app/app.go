@@ -64,11 +64,14 @@ func New(cfg *config.Config) (*App, error) {
 	client := immich.NewClient(cfg.ApiURL, cfg.EffectiveApiKey(), workers)
 	gpClient := googlephotos.NewClient(logger, workers)
 
-	// Initialize persistent dedup state
+	// Initialize persistent dedup state and media temp directory
 	dataDir := cfg.DataDir
 	if dataDir == "" {
 		dataDir = "./data"
 	}
+	tmpDir := filepath.Join(dataDir, "tmp")
+	googlephotos.CleanupTempDir(tmpDir)
+	gpClient.SetTempDir(tmpDir)
 	syncState := state.New(filepath.Join(dataDir, "sync-state.json"))
 	if err := syncState.Load(); err != nil {
 		logger.Warn("Failed to load sync state, starting fresh", "error", err)
@@ -891,6 +894,10 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 	safeId = strings.ReplaceAll(safeId, ":", "_")
 	baseName := fmt.Sprintf("gp_%s", safeId)
 	isVideoItem := p.IsVideo
+	if isVideoItem && cfg.SkipVideos {
+		a.Logger.Debug("Skipping video item", "id", p.ID)
+		return "", false, 0, 0, nil
+	}
 
 	// Album-level dedup: the album is fetched fresh from Immich, so a hit here
 	// is authoritative even when the persistent state is stale.
@@ -947,11 +954,14 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 	if err != nil {
 		return "", false, 0, 0, fmt.Errorf("error downloading item: %w", err)
 	}
-	data, ext, isVideo := media.Data, media.Ext, media.Kind == "video"
+	defer media.Close()
 
-	bytesDownloaded := int64(len(data))
-	if len(media.VideoData) > 0 {
-		bytesDownloaded += int64(len(media.VideoData))
+	primaryPayload := media.Primary
+	ext, isVideo := media.Ext, media.Kind == "video"
+
+	bytesDownloaded := primaryPayload.Size()
+	if media.Video != nil {
+		bytesDownloaded += media.Video.Size()
 	}
 
 	// If a type-mismatched state entry turns out to match the media we just
@@ -989,59 +999,69 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 			"id", safeId, "is_video", isVideo)
 	}
 
-	// Handle motion photos for images
+	// Handle motion photos for images (only inspect bytes when in memory; if an
+	// unusually large image spilled to disk, stream it straight through).
 	if !isVideo {
-		imageData, videoData, isMotion, hadMotionXMP := googlephotos.ExtractMotionPhoto(data, a.Logger)
+		var imagePayload *googlephotos.MediaPayload = primaryPayload
+		var videoPayload *googlephotos.MediaPayload
+		var isMotion, hadMotionXMP bool
 		motionVideoExt := ".mp4"
-		// Some Motion Photos contain identifying XMP metadata while Google
-		// serves the video component separately through the =dv endpoint.
-		// Preserve upstream's sidecar behavior for those files.
-		if !isMotion && hadMotionXMP {
-			sidecarData, sidecarExt, sidecarErr := googlephotos.DownloadMotionVideoSidecar(ctx, a.GPClient, p.URL)
-			if sidecarErr == nil {
-				videoData = sidecarData
-				isMotion = true
-				if sidecarExt != "" {
-					motionVideoExt = sidecarExt
+
+		if rawData, inMem := primaryPayload.Bytes(); inMem {
+			var extractedImg, extractedVid []byte
+			extractedImg, extractedVid, isMotion, hadMotionXMP = googlephotos.ExtractMotionPhoto(rawData, a.Logger)
+			if isMotion {
+				imagePayload = googlephotos.NewMemoryPayload(extractedImg)
+				videoPayload = googlephotos.NewMemoryPayload(extractedVid)
+			} else if hadMotionXMP {
+				sidecarPayload, sidecarExt, sidecarErr := googlephotos.DownloadMotionVideoSidecarPayload(ctx, a.GPClient, p.URL)
+				if sidecarErr == nil {
+					defer sidecarPayload.Close()
+					videoPayload = sidecarPayload
+					isMotion = true
+					if sidecarExt != "" {
+						motionVideoExt = sidecarExt
+					}
+					a.Logger.Debug("Motion photo sidecar downloaded",
+						"id", safeId,
+						"video_size", videoPayload.Size(),
+					)
+				} else {
+					a.Logger.Debug("Motion XMP found but sidecar unavailable, stripping XMP flags",
+						"id", safeId,
+						"error", sidecarErr,
+					)
+					googlephotos.StripMotionPhotoXMP(extractedImg)
+					imagePayload = googlephotos.NewMemoryPayload(extractedImg)
 				}
-				a.Logger.Debug("Motion photo sidecar downloaded",
-					"id", safeId,
-					"video_size", len(videoData),
-				)
-			} else {
-				a.Logger.Debug("Motion XMP found but sidecar unavailable, stripping XMP flags",
-					"id", safeId,
-					"error", sidecarErr,
-				)
-				googlephotos.StripMotionPhotoXMP(imageData)
 			}
 		}
 
 		// Live photos detected via Apple QuickTime sidecar metadata: the
 		// video component was already fetched by DownloadItemMedia.
-		if !isMotion && !hadMotionXMP && media.Kind == "live" {
-			videoData = media.VideoData
+		if !isMotion && !hadMotionXMP && media.Kind == "live" && media.Video != nil {
+			videoPayload = media.Video
 			isMotion = true
 			if media.VideoExt != "" {
 				motionVideoExt = media.VideoExt
 			}
 			a.Logger.Debug("Live photo sidecar downloaded",
 				"id", safeId,
-				"video_size", len(videoData),
+				"video_size", videoPayload.Size(),
 			)
 		}
 
-		if isMotion {
+		if isMotion && videoPayload != nil {
 			a.Logger.Debug("Detected motion photo",
 				"id", safeId,
-				"image_size", len(imageData),
-				"video_size", len(videoData),
+				"image_size", imagePayload.Size(),
+				"video_size", videoPayload.Size(),
 			)
 
 			// Upload the video part first
 			videoFilename := baseName + motionVideoExt
-			videoId, videoDup, videoErr := a.Client.UploadAssetWithVisibility(ctx,
-				videoData, videoFilename, p.TakenAt, "", "hidden")
+			videoId, videoDup, videoErr := a.Client.UploadAssetFromOpener(ctx,
+				videoPayload.Open, videoFilename, p.TakenAt, "", immich.UploadOptions{Visibility: "hidden"})
 			if videoErr != nil {
 				a.Logger.Warn("Failed to upload motion video, uploading image as static photo", "error", videoErr)
 			} else if videoDup {
@@ -1052,11 +1072,11 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 			var uploadedId string
 			var isDup bool
 			if videoId != "" {
-				uploadedId, isDup, err = a.Client.UploadAssetWithLive(ctx,
-					imageData, filename, p.TakenAt, description, videoId)
+				uploadedId, isDup, err = a.Client.UploadAssetFromOpener(ctx,
+					imagePayload.Open, filename, p.TakenAt, description, immich.UploadOptions{LivePhotoVideoID: videoId})
 			} else {
-				uploadedId, isDup, err = a.Client.UploadAsset(ctx,
-					imageData, filename, p.TakenAt, description)
+				uploadedId, isDup, err = a.Client.UploadAssetFromOpener(ctx,
+					imagePayload.Open, filename, p.TakenAt, description, immich.UploadOptions{})
 			}
 			if err != nil {
 				return "", false, bytesDownloaded, 0, fmt.Errorf("error uploading %s: %w", filename, err)
@@ -1077,9 +1097,9 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 				}
 			}
 
-			bytesUploaded := int64(len(imageData))
+			bytesUploaded := imagePayload.Size()
 			if videoId != "" {
-				bytesUploaded += int64(len(videoData))
+				bytesUploaded += videoPayload.Size()
 			}
 			a.State.Set(baseName, uploadedId)
 			a.queueUploadDescription(uploadedId, description, isDup)
@@ -1092,10 +1112,10 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 		}
 
 		// Not a motion photo
-		data = imageData
+		primaryPayload = imagePayload
 	}
 
-	uploadedId, isDup, err := a.Client.UploadAsset(ctx, data, filename, p.TakenAt, description)
+	uploadedId, isDup, err := a.Client.UploadAssetFromOpener(ctx, primaryPayload.Open, filename, p.TakenAt, description, immich.UploadOptions{})
 	if err != nil {
 		return "", false, bytesDownloaded, 0, fmt.Errorf("error uploading %s: %w", filename, err)
 	}
@@ -1103,7 +1123,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, client *immic
 		return "", false, bytesDownloaded, 0, fmt.Errorf("upload returned empty ID for %s", filename)
 	}
 
-	bytesUploaded := int64(len(data))
+	bytesUploaded := primaryPayload.Size()
 	a.State.Set(baseName, uploadedId)
 	a.queueUploadDescription(uploadedId, description, isDup)
 

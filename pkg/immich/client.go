@@ -229,8 +229,17 @@ func NewClient(apiURL, apiKey string, maxConnsPerHost int) *Client {
 	}
 }
 
-// doHTTP executes a single HTTP request and returns the response body, status code, and any error
+// doHTTP executes a single HTTP request with the standard API client.
 func (c *Client) doHTTP(ctx context.Context, method, path string, body io.Reader, contentType string) ([]byte, int, error) {
+	return c.doHTTPWithClient(ctx, c.client, method, path, body, contentType)
+}
+
+// doHTTPWithClient executes a single HTTP request using the supplied client and
+// returns the response body, status code, and any error.
+func (c *Client) doHTTPWithClient(ctx context.Context, httpClient *http.Client, method, path string, body io.Reader, contentType string) ([]byte, int, error) {
+	if httpClient == nil {
+		httpClient = c.client
+	}
 	url := fmt.Sprintf("%s/%s", c.APIURL, path)
 
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
@@ -246,7 +255,7 @@ func (c *Client) doHTTP(ctx context.Context, method, path string, body io.Reader
 	}
 	req.Header.Set("x-api-key", c.APIKey)
 
-	res, err := c.client.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -505,10 +514,26 @@ func (c *Client) UploadAssetWithVisibility(ctx context.Context, data []byte, fil
 	return c.uploadAssetWithOptions(ctx, data, filename, createdAt, description, "", visibility)
 }
 
+// UploadOptions configures optional upload form fields.
+type UploadOptions struct {
+	LivePhotoVideoID string
+	Visibility       string
+}
+
+// UploadAssetFromOpener streams an asset from an opener function with retries.
+// The opener is invoked on each attempt so transient failures never send an
+// empty body, and the returned ReadCloser is closed after each attempt.
+func (c *Client) UploadAssetFromOpener(ctx context.Context, open func() (io.ReadCloser, error), filename string, createdAt time.Time, description string, opts UploadOptions) (string, bool, error) {
+	return c.uploadWithRetry(ctx, open, filename, createdAt, description, opts.LivePhotoVideoID, opts.Visibility)
+}
+
 func (c *Client) uploadAssetWithOptions(ctx context.Context, data []byte, filename string, createdAt time.Time, description string, livePhotoVideoId string, visibility string) (string, bool, error) {
-	return c.uploadWithRetry(ctx, func() (io.Reader, error) {
-		return bytes.NewReader(data), nil
-	}, filename, createdAt, description, livePhotoVideoId, visibility)
+	return c.UploadAssetFromOpener(ctx, func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}, filename, createdAt, description, UploadOptions{
+		LivePhotoVideoID: livePhotoVideoId,
+		Visibility:       visibility,
+	})
 }
 
 // UploadAssetFromFile uploads a file without reading it into memory. The file
@@ -517,12 +542,12 @@ func (c *Client) UploadAssetFromFile(ctx context.Context, path, filename string,
 	if filename == "" {
 		filename = filepath.Base(path)
 	}
-	return c.uploadWithRetry(ctx, func() (io.Reader, error) {
+	return c.UploadAssetFromOpener(ctx, func() (io.ReadCloser, error) {
 		return os.Open(path)
-	}, filename, createdAt, description, "", "")
+	}, filename, createdAt, description, UploadOptions{})
 }
 
-func (c *Client) uploadWithRetry(ctx context.Context, open func() (io.Reader, error), filename string, createdAt time.Time, description string, livePhotoVideoId string, visibility string) (string, bool, error) {
+func (c *Client) uploadWithRetry(ctx context.Context, open func() (io.ReadCloser, error), filename string, createdAt time.Time, description string, livePhotoVideoId string, visibility string) (string, bool, error) {
 	var lastErr error
 	for attempt := 0; attempt <= uploadMaxRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -540,9 +565,7 @@ func (c *Client) uploadWithRetry(ctx context.Context, open func() (io.Reader, er
 			return "", false, err
 		}
 		id, isDup, uploadErr := c.doUpload(ctx, source, filename, createdAt, description, livePhotoVideoId, visibility)
-		if closer, ok := source.(io.Closer); ok {
-			_ = closer.Close()
-		}
+		_ = source.Close()
 		if uploadErr == nil {
 			return id, isDup, nil
 		}
@@ -552,6 +575,8 @@ func (c *Client) uploadWithRetry(ctx context.Context, open func() (io.Reader, er
 }
 
 // doUpload performs a single multipart upload attempt. The caller owns source.
+// It uses downloadClient (Timeout: 0) so large video uploads rely on ctx
+// cancellation instead of failing after the 120s API timeout.
 func (c *Client) doUpload(ctx context.Context, source io.Reader, filename string, createdAt time.Time, description string, livePhotoVideoId string, visibility string) (string, bool, error) {
 	pr, pw := io.Pipe()
 	multipartWriter := multipart.NewWriter(pw)
@@ -592,7 +617,7 @@ func (c *Client) doUpload(ctx context.Context, source io.Reader, filename string
 		}
 	}()
 
-	resp, _, err := c.doHTTP(ctx, "POST", "assets", pr, multipartWriter.FormDataContentType())
+	resp, _, err := c.doHTTPWithClient(ctx, c.downloadClient, "POST", "assets", pr, multipartWriter.FormDataContentType())
 	if err != nil {
 		return "", false, err
 	}
