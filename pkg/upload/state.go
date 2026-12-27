@@ -7,15 +7,19 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"warreth.dev/gphotos2immich/pkg/immich"
 )
 
 // State is the persistent record of what was uploaded to Google Photos.
 // It is deliberately separate from the import dedup state so a repair in one
 // direction cannot corrupt the other.
 type State struct {
-	mu   sync.Mutex
-	path string
-	data stateData
+	mu         sync.Mutex
+	path       string
+	data       stateData
+	byMediaKey map[string]string
+	byChecksum map[string]string
 }
 
 type stateData struct {
@@ -58,8 +62,10 @@ type PendingAlbumAdd struct {
 // NewState creates a state backed by path.
 func NewState(path string) *State {
 	return &State{
-		path: path,
-		data: stateData{Version: stateVersion, Albums: make(map[string]*AlbumState)},
+		path:       path,
+		data:       stateData{Version: stateVersion, Albums: make(map[string]*AlbumState)},
+		byMediaKey: make(map[string]string),
+		byChecksum: make(map[string]string),
 	}
 }
 
@@ -97,7 +103,39 @@ func (s *State) Load() error {
 		data.Version = stateVersion
 	}
 	s.data = data
+	s.rebuildIndexesLocked()
 	return nil
+}
+
+func (s *State) rebuildIndexesLocked() {
+	s.byMediaKey = make(map[string]string)
+	s.byChecksum = make(map[string]string)
+	for _, album := range s.data.Albums {
+		if album == nil {
+			continue
+		}
+		for assetID, asset := range album.Assets {
+			if asset == nil || asset.Status != "uploaded" {
+				continue
+			}
+			if asset.GoogleMediaKey != "" {
+				if _, exists := s.byMediaKey[asset.GoogleMediaKey]; !exists {
+					s.byMediaKey[asset.GoogleMediaKey] = assetID
+				}
+			}
+			if norm := immich.NormalizeChecksum(asset.Checksum); norm != "" {
+				if _, exists := s.byChecksum[norm]; !exists {
+					s.byChecksum[norm] = assetID
+				}
+			}
+		}
+	}
+}
+
+func (s *State) ensureIndexesLocked() {
+	if s.byMediaKey == nil || s.byChecksum == nil {
+		s.rebuildIndexesLocked()
+	}
 }
 
 // Save writes the state atomically.
@@ -149,8 +187,28 @@ func (s *State) Set(albumID, assetID string, asset AssetState) {
 	if album.Assets == nil {
 		album.Assets = make(map[string]*AssetState)
 	}
+	prev := album.Assets[assetID]
 	copy := asset
 	album.Assets[assetID] = &copy
+	s.ensureIndexesLocked()
+	// If this asset previously indexed a different key/checksum or stopped being
+	// "uploaded", rebuild to keep reverse maps exact.
+	if prev != nil && prev.Status == "uploaded" && (asset.Status != "uploaded" || prev.GoogleMediaKey != asset.GoogleMediaKey || immich.NormalizeChecksum(prev.Checksum) != immich.NormalizeChecksum(asset.Checksum)) {
+		s.rebuildIndexesLocked()
+		return
+	}
+	if asset.Status == "uploaded" {
+		if asset.GoogleMediaKey != "" {
+			if _, exists := s.byMediaKey[asset.GoogleMediaKey]; !exists {
+				s.byMediaKey[asset.GoogleMediaKey] = assetID
+			}
+		}
+		if norm := immich.NormalizeChecksum(asset.Checksum); norm != "" {
+			if _, exists := s.byChecksum[norm]; !exists {
+				s.byChecksum[norm] = assetID
+			}
+		}
+	}
 }
 
 // Get returns one asset state.
@@ -243,4 +301,34 @@ func (s *State) AlbumSummary(albumID string) (uploaded, skipped, failed int) {
 		}
 	}
 	return uploaded, skipped, failed
+}
+
+// HasGoogleMediaKey returns the original Immich asset ID for any uploaded item
+// matching the given Google Photos media key.
+func (s *State) HasGoogleMediaKey(mediaKey string) (string, bool) {
+	if s == nil || mediaKey == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureIndexesLocked()
+	id, ok := s.byMediaKey[mediaKey]
+	return id, ok
+}
+
+// HasChecksum returns the original Immich asset ID for any uploaded item whose
+// SHA-1 checksum matches (in any common hex/base64 encoding).
+func (s *State) HasChecksum(checksum string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	target := immich.NormalizeChecksum(checksum)
+	if target == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureIndexesLocked()
+	id, ok := s.byChecksum[target]
+	return id, ok
 }

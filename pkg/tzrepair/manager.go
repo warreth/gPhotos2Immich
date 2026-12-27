@@ -98,14 +98,14 @@ type Manager struct {
 	workers   int
 	logger    *slog.Logger
 
-	mu            sync.Mutex
-	candidates    map[string]candidate
-	seenThisCycle map[string]bool
-	fullCycle     bool
-	scanning      bool
-	scanned       bool
-	dismissed     bool
-	loggedOnce    bool
+	mu         sync.Mutex
+	candidates map[string]candidate
+	pending    map[string]candidate
+	fullCycle  bool
+	scanning   bool
+	scanned    bool
+	dismissed  bool
+	loggedOnce bool
 
 	running     bool
 	total       int
@@ -171,8 +171,8 @@ func (m *Manager) saveStateLocked() error {
 	return os.Rename(tmpPath, m.statePath)
 }
 
-// BeginScan marks the start of a sync cycle. When fullCycle is true, FinishScan
-// can safely prune candidates that were no longer seen.
+// BeginScan marks the start of a sync cycle. Candidates collected during the
+// cycle are staged in pending so mid-scan partial counts are never exposed.
 func (m *Manager) BeginScan(fullCycle bool) {
 	if m == nil {
 		return
@@ -182,9 +182,12 @@ func (m *Manager) BeginScan(fullCycle bool) {
 	m.scanning = true
 	m.fullCycle = fullCycle
 	if fullCycle {
-		m.seenThisCycle = make(map[string]bool)
+		m.pending = make(map[string]candidate)
 	} else {
-		m.seenThisCycle = nil
+		m.pending = make(map[string]candidate, len(m.candidates))
+		for id, c := range m.candidates {
+			m.pending[id] = c
+		}
 	}
 }
 
@@ -197,19 +200,20 @@ func (m *Manager) Record(client *immich.Client, assetID, album string, p googlep
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.fullCycle && m.seenThisCycle != nil {
-		m.seenThisCycle[assetID] = true
-	}
-	if !needed {
-		delete(m.candidates, assetID)
+	if m.running {
 		return
 	}
-	if m.running {
+	target := m.candidates
+	if m.scanning && m.pending != nil {
+		target = m.pending
+	}
+	if !needed {
+		delete(target, assetID)
 		return
 	}
 	_, offsetSec := p.TakenAt.Zone()
 	ownerKey := client.CanonicalAPIURL() + "\x00" + client.APIKey
-	m.candidates[assetID] = candidate{
+	target[assetID] = candidate{
 		AssetID:   assetID,
 		Client:    client,
 		OwnerKey:  ownerKey,
@@ -221,7 +225,7 @@ func (m *Manager) Record(client *immich.Client, assetID, album string, p googlep
 	}
 }
 
-// FinishScan ends the current scan cycle and optionally prunes unseen assets.
+// FinishScan commits staged scan results and exposes the final count.
 func (m *Manager) FinishScan(complete bool) {
 	if m == nil {
 		return
@@ -229,14 +233,18 @@ func (m *Manager) FinishScan(complete bool) {
 	m.mu.Lock()
 	m.scanning = false
 	m.scanned = true
-	if complete && m.fullCycle && m.seenThisCycle != nil && !m.running {
-		for id := range m.candidates {
-			if !m.seenThisCycle[id] {
-				delete(m.candidates, id)
+	if m.pending != nil && !m.running {
+		if complete || !m.fullCycle {
+			m.candidates = m.pending
+		} else {
+			// Full cycle had a scrape failure: merge updates instead of
+			// dropping previously found candidates from failed albums.
+			for id, c := range m.pending {
+				m.candidates[id] = c
 			}
 		}
 	}
-	m.seenThisCycle = nil
+	m.pending = nil
 	m.fullCycle = false
 	st := m.statusLocked()
 	shouldLog := st.AffectedCount > 0 && !m.dismissed && !m.loggedOnce
@@ -365,6 +373,11 @@ func (m *Manager) Start(_ context.Context) (Status, error) {
 		st := m.statusLocked()
 		m.mu.Unlock()
 		return st, fmt.Errorf("timezone repair is already running")
+	}
+	if m.scanning {
+		st := m.statusLocked()
+		m.mu.Unlock()
+		return st, fmt.Errorf("timezone check is still running; wait for the sync to finish")
 	}
 	if len(m.candidates) == 0 {
 		st := m.statusLocked()

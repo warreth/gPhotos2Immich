@@ -15,14 +15,18 @@ type scraperResolver struct {
 }
 
 func (r scraperResolver) Resolve(ctx context.Context, shareURL string) (syncback.AlbumInfo, error) {
-	album, err := googlephotos.ScrapeAlbum(ctx, r.client, shareURL)
+	album, err := googlephotos.ResolveAlbumInfo(ctx, r.client, shareURL)
 	if err != nil {
 		return syncback.AlbumInfo{}, err
+	}
+	items := album.ItemCount
+	if items == 0 {
+		items = len(album.Photos)
 	}
 	return syncback.AlbumInfo{
 		MediaKey: album.MediaKey,
 		Title:    album.Title,
-		Items:    len(album.Photos),
+		Items:    items,
 	}, nil
 }
 

@@ -38,6 +38,18 @@ func resolveGotohpBinary(configured string) string {
 // resolve tight album mappings; the per-album uploadToGoogle switch is the real
 // opt-in, and GoogleUpload.Enabled only controls the automatic schedule.
 func NewSyncBack(cfg *config.Config, imported upload.ImportedAssetSource, logger *slog.Logger, notifier *notify.Service, web *gphotosweb.Client) *syncback.Service {
+	dataDir := cfg.DataDir
+	if dataDir == "" {
+		dataDir = "./data"
+	}
+	uploadState := upload.NewState(filepath.Join(dataDir, "upload-state.json"))
+	if err := uploadState.Load(); err != nil && logger != nil {
+		logger.Warn("Could not load upload state", "error", err)
+	}
+	return newSyncBackWithState(cfg, imported, uploadState, logger, notifier, web)
+}
+
+func newSyncBackWithState(cfg *config.Config, imported upload.ImportedAssetSource, uploadState *upload.State, logger *slog.Logger, notifier *notify.Service, web *gphotosweb.Client) *syncback.Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -50,11 +62,6 @@ func NewSyncBack(cfg *config.Config, imported upload.ImportedAssetSource, logger
 	google := gphotos.NewCLIClient(resolveGotohpBinary(cfg.EffectiveGotohpBinary()), cfg.EffectiveGotohpConfig())
 	gpClient := googlephotos.NewClient(logger, cfg.EffectiveThreads())
 	immichClient := immich.NewClient(cfg.ApiURL, cfg.EffectiveApiKey(), cfg.EffectiveThreads())
-
-	uploadState := upload.NewState(filepath.Join(dataDir, "upload-state.json"))
-	if err := uploadState.Load(); err != nil {
-		logger.Warn("Could not load upload state", "error", err)
-	}
 
 	uploader := &upload.Service{
 		Immich:           immichClient,
@@ -122,4 +129,12 @@ func (uploadProgressReporter) UploadItem(uploaded, failed bool) {
 
 func (uploadProgressReporter) UploadFinished(album string, uploaded, failed int) {
 	progress.FinishUpload(album, uploaded, failed)
+}
+
+func (uploadProgressReporter) UploadStage(detail string) {
+	progress.SetUploadDetail(detail)
+}
+
+func (uploadProgressReporter) UploadSkipped() {
+	progress.RecordUploadSkipped()
 }

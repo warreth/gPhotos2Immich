@@ -1124,3 +1124,93 @@ func TestStateKeepsUploadedByAcrossReload(t *testing.T) {
 		t.Fatalf("pending = %#v", pending)
 	}
 }
+
+func TestStateLookupByGoogleMediaKeyAndChecksum(t *testing.T) {
+	state := NewState(filepath.Join(t.TempDir(), "upload-state.json"))
+	state.Set("album-1", "orig-1", AssetState{
+		GoogleMediaKey: "gp-123",
+		Checksum:       "Q1vkRe74N3bKOqqanVPowdIGU9E=",
+		Status:         "uploaded",
+	})
+	state.Set("album-1", "failed-1", AssetState{
+		GoogleMediaKey: "gp-fail",
+		Checksum:       "435be445eef83776ca3aaa9a9d53e8c1d20653d1",
+		Status:         "failed",
+	})
+	if id, ok := state.HasGoogleMediaKey("gp-123"); !ok || id != "orig-1" {
+		t.Fatalf("HasGoogleMediaKey = (%q, %v)", id, ok)
+	}
+	if _, ok := state.HasGoogleMediaKey("gp-fail"); ok {
+		t.Fatal("failed upload must not match HasGoogleMediaKey")
+	}
+	if id, ok := state.HasChecksum("Q1vkRe74N3bKOqqanVPowdIGU9E"); !ok || id != "orig-1" {
+		t.Fatalf("HasChecksum = (%q, %v)", id, ok)
+	}
+}
+
+func TestSyncAlbumLivePhotoSkipsNonMovSidecar(t *testing.T) {
+	album := newAlbum(struct{ id, name, typ, live, owner string }{"live1", "IMG_1.JPG", "IMAGE", "video1", ""})
+	state := NewState(filepath.Join(t.TempDir(), "upload-state.json"))
+	google := &fakeGoogle{results: []gphotos.UploadResult{{Path: "live1__IMG_1.JPG", MediaKey: "g-still"}}}
+	service := &Service{
+		Immich: &fakeImmich{
+			album: album,
+			assets: map[string]*immich.Asset{
+				"video1": {Id: "video1", OriginalFileName: "IMG_1.MP4", Type: "VIDEO"},
+			},
+			downloads: map[string][]byte{},
+		},
+		Google:      google,
+		State:       state,
+		Imported:    fakeImported{ids: map[string]bool{}},
+		StagingRoot: t.TempDir(),
+		Threads:     1,
+	}
+	summary, err := service.SyncAlbum(context.Background(), AlbumMapping{
+		ImmichAlbumID: "album-1", GoogleAlbumKey: "AF1QipAlbum",
+	})
+	if err != nil {
+		t.Fatalf("SyncAlbum failed: %v", err)
+	}
+	if summary.Uploaded != 1 || summary.Failed != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	if len(google.files) != 1 || google.files[0] != "live1__IMG_1.JPG" {
+		t.Fatalf("expected only still to be staged for non-.mov sidecar, got %#v", google.files)
+	}
+}
+
+func TestSyncAlbumDoesNotOverwritePreferredResultOnCollision(t *testing.T) {
+	album := newAlbum(struct{ id, name, typ, live, owner string }{"live1", "IMG_1.HEIC", "IMAGE", "", ""})
+	state := NewState(filepath.Join(t.TempDir(), "upload-state.json"))
+	writer := &fakeWriter{}
+	google := &fakeGoogle{results: []gphotos.UploadResult{
+		{Path: "live1__IMG_1.HEIC", MediaKey: "g-live", IsLivePhoto: true},
+		{Path: "live1__IMG_1.MOV", MediaKey: "g-other", Skipped: true},
+	}}
+	service := &Service{
+		Immich:       &fakeImmich{album: album, downloads: map[string][]byte{}},
+		Google:       google,
+		State:        state,
+		Imported:     fakeImported{ids: map[string]bool{}},
+		SharedWriter: writer,
+		StagingRoot:  t.TempDir(),
+		Threads:      1,
+	}
+	summary, err := service.SyncAlbum(context.Background(), AlbumMapping{
+		ImmichAlbumID: "album-1", GoogleAlbumKey: "AF1QipShared", Shared: true,
+	})
+	if err != nil {
+		t.Fatalf("SyncAlbum failed: %v", err)
+	}
+	if summary.Uploaded != 1 || summary.Skipped != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	if len(writer.calls) != 1 || len(writer.calls[0].keys) != 1 || writer.calls[0].keys[0] != "g-live" {
+		t.Fatalf("expected preferred live photo media key g-live, writer calls = %#v", writer.calls)
+	}
+	asset, _ := state.Get("album-1", "live1")
+	if asset.GoogleMediaKey != "g-live" || !asset.IsLivePhoto {
+		t.Fatalf("state = %#v", asset)
+	}
+}

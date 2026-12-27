@@ -51,6 +51,14 @@ type ProgressReporter interface {
 	UploadFinished(album string, uploaded, failed int)
 }
 
+type uploadStageReporter interface {
+	UploadStage(detail string)
+}
+
+type uploadSkipReporter interface {
+	UploadSkipped()
+}
+
 // ImportedAssetSource tells the uploader which Immich assets came from Google
 // Photos, so they are never uploaded back.
 type ImportedAssetSource interface {
@@ -132,12 +140,13 @@ type Service struct {
 
 // uploadGroup is the staging area and session for one Google account.
 type uploadGroup struct {
-	key    string // Google email, or "" for the primary account
-	dir    string
-	route  AccountRoute
-	assets map[string]bool
-	paths  map[string]string // staged path -> immich asset id
-	staged int
+	key       string // Google email, or "" for the primary account
+	dir       string
+	route     AccountRoute
+	assets    map[string]bool
+	checksums map[string]string // immich asset id -> normalized sha1 hex
+	paths     map[string]string // staged path -> immich asset id
+	staged    int
 }
 
 // SyncAlbum uploads new Immich assets to the mapped Google album.
@@ -224,6 +233,7 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 		}
 		if imported[asset.Id] {
 			summary.Skipped++
+			s.reportUploadSkipped()
 			continue
 		}
 		if state, ok := s.State.Get(mapping.ImmichAlbumID, asset.Id); ok {
@@ -235,21 +245,25 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 				}
 				if !handled[asset.Id] {
 					summary.Skipped++
+					s.reportUploadSkipped()
 				}
 				continue
 			}
 		}
 		if asset.Type != "" && asset.Type != "IMAGE" && asset.Type != "VIDEO" {
 			summary.Skipped++
+			s.reportUploadSkipped()
 			continue
 		}
 		if asset.LivePhotoVideoID != "" && mapping.SkipLivePhotos {
 			summary.Skipped++
+			s.reportUploadSkipped()
 			continue
 		}
 		route, ok := s.resolveRoute(ctx, asset, mapping.StrictAccountMatching, logger)
 		if !ok {
 			summary.Skipped++
+			s.reportUploadSkipped()
 			continue
 		}
 		routes[route.GoogleEmail] = route
@@ -279,6 +293,7 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 			s.State.Set(mapping.ImmichAlbumID, entry.asset.Id, AssetState{
 				GoogleMediaKey: state.GoogleMediaKey,
 				Filename:       state.Filename,
+				Checksum:       state.Checksum,
 				IsLivePhoto:    state.IsLivePhoto,
 				UploadedBy:     state.UploadedBy,
 				Status:         "failed",
@@ -288,6 +303,7 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 			continue
 		}
 		summary.Skipped++
+		s.reportUploadSkipped()
 	}
 
 	// Stage every planned asset in its account's sub-directory, so a gotohp
@@ -300,10 +316,14 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 		if err := ctx.Err(); err != nil {
 			return summary, err
 		}
+		s.reportUploadStage(fmt.Sprintf("Downloading %d / %d from Immich...", i+1, len(plan)))
 		asset := entry.asset
 		group := stagingGroup(groups, &groupOrder, albumDir, entry.route)
 		if err := os.MkdirAll(group.dir, 0755); err != nil {
 			return summary, fmt.Errorf("create staging directory: %w", err)
+		}
+		if norm := immich.NormalizeChecksum(asset.Checksum); norm != "" {
+			group.checksums[asset.Id] = norm
 		}
 
 		stillName := asset.OriginalFileName
@@ -325,11 +345,13 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 			logger.Warn("Could not download Immich asset for Google upload", "asset_id", asset.Id, "error", err)
 			s.State.Set(mapping.ImmichAlbumID, asset.Id, AssetState{
 				Filename:   stillName,
+				Checksum:   group.checksums[asset.Id],
 				UploadedBy: group.key,
 				Status:     "failed",
 				Error:      err.Error(),
 			})
 			summary.Failed++
+			s.reportUpload(false, true)
 			continue
 		}
 		setModTime(stillPath, asset.FileCreatedAt)
@@ -348,17 +370,22 @@ func (s *Service) SyncAlbum(ctx context.Context, mapping AlbumMapping) (Summary,
 				if videoExt == "" {
 					videoExt = ".MOV"
 				}
-				videoName := asset.Id + "__" + strings.TrimSuffix(stillName, filepath.Ext(stillName)) + videoExt
-				videoPath := filepath.Join(group.dir, videoName)
-				if err := s.Immich.DownloadAssetToFile(ctx, asset.LivePhotoVideoID, videoPath); err != nil {
-					logger.Warn("Could not download Live Photo video; uploading the still only",
-						"asset_id", asset.Id, "video_id", asset.LivePhotoVideoID, "error", err)
+				if !strings.EqualFold(videoExt, ".mov") {
+					logger.Debug("Skipping non-.mov Live Photo video sidecar; uploading still only",
+						"asset_id", asset.Id, "video_id", asset.LivePhotoVideoID, "ext", videoExt)
 				} else {
-					setModTime(videoPath, asset.FileCreatedAt)
-					group.paths[videoPath] = asset.Id
-					group.assets[asset.Id] = true
-					group.staged++
-					staged++
+					videoName := asset.Id + "__" + strings.TrimSuffix(stillName, filepath.Ext(stillName)) + videoExt
+					videoPath := filepath.Join(group.dir, videoName)
+					if err := s.Immich.DownloadAssetToFile(ctx, asset.LivePhotoVideoID, videoPath); err != nil {
+						logger.Warn("Could not download Live Photo video; uploading the still only",
+							"asset_id", asset.Id, "video_id", asset.LivePhotoVideoID, "error", err)
+					} else {
+						setModTime(videoPath, asset.FileCreatedAt)
+						group.paths[videoPath] = asset.Id
+						group.assets[asset.Id] = true
+						group.staged++
+						staged++
+					}
 				}
 			}
 		}
@@ -516,6 +543,7 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 		// Upload to the library only; the album add is done below.
 		uploadAlbumKey = ""
 	}
+	s.reportUploadStage(fmt.Sprintf("Uploading %d %s to Google Photos...", len(group.assets), map[bool]string{true: "item", false: "items"}[len(group.assets) == 1]))
 	results, uploadErr := s.Google.Upload(ctx, gphotos.UploadRequest{
 		StagingDir:     group.dir,
 		AlbumKey:       uploadAlbumKey,
@@ -542,6 +570,36 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 	}
 	albumAddFailed := !groupUseWebAdd && errors.As(uploadErr, &albumErr)
 
+	type chosenResult struct {
+		mediaKey    string
+		isLivePhoto bool
+		skipped     bool
+		failed      bool
+	}
+	chosen := make(map[string]chosenResult)
+	preferResult := func(assetID string, next chosenResult) bool {
+		prev, ok := chosen[assetID]
+		if !ok {
+			chosen[assetID] = next
+			return true
+		}
+		if prev.failed && !next.failed {
+			chosen[assetID] = next
+			return true
+		}
+		if !next.failed && !prev.failed {
+			if next.isLivePhoto && !prev.isLivePhoto {
+				chosen[assetID] = next
+				return true
+			}
+			if next.isLivePhoto == prev.isLivePhoto && !next.skipped && prev.skipped {
+				chosen[assetID] = next
+				return true
+			}
+		}
+		return false
+	}
+
 	toAdd := make(map[string]string) // immich asset id -> google media key
 	seen := make(map[string]bool)
 	for _, result := range results {
@@ -559,31 +617,44 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 		}
 		seen[assetID] = true
 		filename := strings.TrimPrefix(filepath.Base(result.Path), assetID+"__")
+		if result.Warning != "" {
+			logger.Warn("Google Photos upload warning",
+				"asset_id", assetID, "filename", filename, "warning", result.Warning)
+		}
 		if result.Error != "" {
-			s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
-				Filename:   filename,
-				UploadedBy: group.key,
-				Status:     "failed",
-				Error:      result.Error,
-			})
-			summary.Failed++
-			s.reportUpload(false, true)
+			if preferResult(assetID, chosenResult{failed: true}) {
+				s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
+					Filename:   filename,
+					Checksum:   group.checksums[assetID],
+					UploadedBy: group.key,
+					Status:     "failed",
+					Error:      result.Error,
+				})
+				summary.Failed++
+				s.reportUpload(false, true)
+			}
 			continue
 		}
 		if albumAddFailed && result.MediaKey != "" {
-			s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
-				GoogleMediaKey: result.MediaKey,
-				Filename:       filename,
-				IsLivePhoto:    result.IsLivePhoto,
-				UploadedBy:     group.key,
-				Status:         "failed",
-				Error:          albumErr.Error(),
-			})
-			summary.Failed++
-			s.reportUpload(false, true)
+			if preferResult(assetID, chosenResult{mediaKey: result.MediaKey, isLivePhoto: result.IsLivePhoto, failed: true}) {
+				s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
+					GoogleMediaKey: result.MediaKey,
+					Filename:       filename,
+					Checksum:       group.checksums[assetID],
+					IsLivePhoto:    result.IsLivePhoto,
+					UploadedBy:     group.key,
+					Status:         "failed",
+					Error:          albumErr.Error(),
+				})
+				summary.Failed++
+				s.reportUpload(false, true)
+			}
 			continue
 		}
 		if result.Skipped {
+			if !preferResult(assetID, chosenResult{mediaKey: result.MediaKey, isLivePhoto: result.IsLivePhoto, skipped: true}) {
+				continue
+			}
 			if groupUseWebAdd && result.MediaKey != "" {
 				// The file is already in the library, but its album add still
 				// has to happen. This is the crash-recovery path: the state
@@ -591,6 +662,7 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 				s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
 					GoogleMediaKey: result.MediaKey,
 					Filename:       filename,
+					Checksum:       group.checksums[assetID],
 					IsLivePhoto:    result.IsLivePhoto,
 					UploadedBy:     group.key,
 					Status:         "uploaded",
@@ -602,6 +674,7 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 			}
 			s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
 				Filename:   filename,
+				Checksum:   group.checksums[assetID],
 				UploadedBy: group.key,
 				Status:     "skipped",
 				Error:      result.SkipReason,
@@ -610,9 +683,13 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 			s.reportUpload(false, false)
 			continue
 		}
+		if !preferResult(assetID, chosenResult{mediaKey: result.MediaKey, isLivePhoto: result.IsLivePhoto}) {
+			continue
+		}
 		s.State.Set(mapping.ImmichAlbumID, assetID, AssetState{
 			GoogleMediaKey: result.MediaKey,
 			Filename:       filename,
+			Checksum:       group.checksums[assetID],
 			IsLivePhoto:    result.IsLivePhoto,
 			UploadedBy:     group.key,
 			Status:         "uploaded",
@@ -649,6 +726,7 @@ func (s *Service) uploadGroup(ctx context.Context, mapping AlbumMapping, group *
 	}
 
 	if groupUseWebAdd && len(toAdd) > 0 {
+		s.reportUploadStage(fmt.Sprintf("Adding %d %s to shared album...", len(toAdd), map[bool]string{true: "item", false: "items"}[len(toAdd) == 1]))
 		keys := make([]string, 0, len(toAdd))
 		for _, mediaKey := range toAdd {
 			keys = append(keys, mediaKey)
@@ -698,11 +776,12 @@ func stagingGroup(groups map[string]*uploadGroup, order *[]string, albumDir stri
 		dir = filepath.Join(albumDir, sanitizeID(key))
 	}
 	group := &uploadGroup{
-		key:    key,
-		dir:    dir,
-		route:  route,
-		assets: make(map[string]bool),
-		paths:  make(map[string]string),
+		key:       key,
+		dir:       dir,
+		route:     route,
+		assets:    make(map[string]bool),
+		checksums: make(map[string]string),
+		paths:     make(map[string]string),
 	}
 	groups[key] = group
 	*order = append(*order, key)
@@ -741,6 +820,18 @@ func (s *Service) addItems(ctx context.Context, writer SharedAlbumWriter, albumK
 func (s *Service) reportUpload(uploaded, failed bool) {
 	if s.Progress != nil {
 		s.Progress.UploadItem(uploaded, failed)
+	}
+}
+
+func (s *Service) reportUploadStage(detail string) {
+	if sr, ok := s.Progress.(uploadStageReporter); ok {
+		sr.UploadStage(detail)
+	}
+}
+
+func (s *Service) reportUploadSkipped() {
+	if sr, ok := s.Progress.(uploadSkipReporter); ok {
+		sr.UploadSkipped()
 	}
 }
 

@@ -555,3 +555,26 @@ func TestBulkUpdateTimeZoneBatchesBy100(t *testing.T) {
 		t.Fatalf("batches = %v tz = %q", sizes, gotTZ)
 	}
 }
+
+func TestNormalizeChecksumAndIndexLookup(t *testing.T) {
+	want := "435be445eef83776ca3aaa9a9d53e8c1d20653d1"
+	for _, raw := range []string{
+		"Q1vkRe74N3bKOqqanVPowdIGU9E",
+		"Q1vkRe74N3bKOqqanVPowdIGU9E=",
+		"435BE445EEF83776CA3AAA9A9D53E8C1D20653D1",
+		want,
+	} {
+		if got := NormalizeChecksum(raw); got != want {
+			t.Errorf("NormalizeChecksum(%q) = %q, want %q", raw, got, want)
+		}
+	}
+	if got := NormalizeChecksum("not-a-sha1"); got != "" {
+		t.Fatalf("expected empty for invalid checksum, got %q", got)
+	}
+
+	idx := NewAssetIndex()
+	idx.AddChecksum("Q1vkRe74N3bKOqqanVPowdIGU9E=", "orig-1")
+	if id, ok := idx.FindByChecksum("Q1vkRe74N3bKOqqanVPowdIGU9E"); !ok || id != "orig-1" {
+		t.Fatalf("FindByChecksum = (%q, %v), want (orig-1, true)", id, ok)
+	}
+}

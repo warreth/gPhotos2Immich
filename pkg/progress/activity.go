@@ -20,12 +20,17 @@ type Event struct {
 
 // AlbumProgress is the live progress for one album being imported.
 type AlbumProgress struct {
-	Name      string `json:"name"`
-	Processed int    `json:"processed"`
-	Total     int    `json:"total"`
-	Added     int    `json:"added"`
-	Skipped   int    `json:"skipped"`
-	Failed    int    `json:"failed"`
+	Name            string    `json:"name"`
+	Phase           string    `json:"phase,omitempty"` // scraping, matching, syncing, finalizing
+	Detail          string    `json:"detail,omitempty"`
+	Processed       int       `json:"processed"`
+	Total           int       `json:"total"`
+	Added           int       `json:"added"`
+	Skipped         int       `json:"skipped"`
+	Failed          int       `json:"failed"`
+	BytesDownloaded int64     `json:"bytesDownloaded,omitempty"`
+	BytesUploaded   int64     `json:"bytesUploaded,omitempty"`
+	StartedAt       time.Time `json:"startedAt,omitempty"`
 }
 
 // Snapshot is the complete state the Web UI renders. It is safe to serialize
@@ -44,6 +49,7 @@ type Snapshot struct {
 
 	UploadRunning   bool      `json:"uploadRunning"`
 	UploadAlbum     string    `json:"uploadAlbum,omitempty"`
+	UploadDetail    string    `json:"uploadDetail,omitempty"`
 	UploadProcessed int       `json:"uploadProcessed"`
 	UploadTotal     int       `json:"uploadTotal"`
 	Uploaded        int       `json:"uploaded"`
@@ -91,6 +97,47 @@ func BeginCycle(albums int) {
 	activity.notifyLocked()
 }
 
+// SetAlbumPhase creates or updates the active album entry with its current
+// phase ("scraping", "matching", "syncing", "finalizing") and status text.
+func SetAlbumPhase(name, phase, detail string) {
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	for i := range activity.snap.ActiveAlbums {
+		if activity.snap.ActiveAlbums[i].Name == name {
+			activity.snap.ActiveAlbums[i].Phase = phase
+			activity.snap.ActiveAlbums[i].Detail = detail
+			activity.snap.UpdatedAt = nowUTC()
+			activity.notifyLocked()
+			return
+		}
+	}
+	activity.snap.ActiveAlbums = append(activity.snap.ActiveAlbums, AlbumProgress{
+		Name:      name,
+		Phase:     phase,
+		Detail:    detail,
+		StartedAt: nowUTC(),
+	})
+	activity.snap.UpdatedAt = nowUTC()
+	activity.notifyLocked()
+}
+
+// RenameAlbum renames an active album entry once the real title is scraped.
+func RenameAlbum(oldName, newName string) {
+	if oldName == "" || newName == "" || oldName == newName {
+		return
+	}
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	for i := range activity.snap.ActiveAlbums {
+		if activity.snap.ActiveAlbums[i].Name == oldName {
+			activity.snap.ActiveAlbums[i].Name = newName
+			activity.snap.UpdatedAt = nowUTC()
+			activity.notifyLocked()
+			return
+		}
+	}
+}
+
 // StartAlbum registers one album as active.
 func StartAlbum(name string, total int) {
 	activity.mu.Lock()
@@ -98,12 +145,20 @@ func StartAlbum(name string, total int) {
 	for i := range activity.snap.ActiveAlbums {
 		if activity.snap.ActiveAlbums[i].Name == name {
 			activity.snap.ActiveAlbums[i].Total = total
+			activity.snap.ActiveAlbums[i].Phase = "syncing"
+			activity.snap.ActiveAlbums[i].Detail = ""
+			activity.snap.ActiveAlbums[i].StartedAt = nowUTC()
 			activity.snap.UpdatedAt = nowUTC()
 			activity.notifyLocked()
 			return
 		}
 	}
-	activity.snap.ActiveAlbums = append(activity.snap.ActiveAlbums, AlbumProgress{Name: name, Total: total})
+	activity.snap.ActiveAlbums = append(activity.snap.ActiveAlbums, AlbumProgress{
+		Name:      name,
+		Phase:     "syncing",
+		Total:     total,
+		StartedAt: nowUTC(),
+	})
 	activity.snap.UpdatedAt = nowUTC()
 	activity.addEventLocked(Event{
 		Level: "info", Category: "import", Message: "Album started",
@@ -114,6 +169,11 @@ func StartAlbum(name string, total int) {
 
 // RecordImport records one processed import item.
 func RecordImport(album string, added, skipped, failed bool) {
+	RecordImportBytes(album, added, skipped, failed, 0, 0)
+}
+
+// RecordImportBytes records one processed import item including transfer bytes.
+func RecordImportBytes(album string, added, skipped, failed bool, bytesDown, bytesUp int64) {
 	activity.mu.Lock()
 	defer activity.mu.Unlock()
 	for i := range activity.snap.ActiveAlbums {
@@ -122,6 +182,8 @@ func RecordImport(album string, added, skipped, failed bool) {
 			continue
 		}
 		a.Processed++
+		a.BytesDownloaded += bytesDown
+		a.BytesUploaded += bytesUp
 		if added {
 			a.Added++
 			activity.snap.Added++
@@ -212,6 +274,7 @@ func BeginUpload(album string, total int) {
 	defer activity.mu.Unlock()
 	activity.snap.UploadRunning = true
 	activity.snap.UploadAlbum = album
+	activity.snap.UploadDetail = "Preparing upload..."
 	activity.snap.UploadProcessed = 0
 	activity.snap.UploadTotal = total
 	activity.snap.Uploaded = 0
@@ -221,6 +284,24 @@ func BeginUpload(album string, total int) {
 		Level: "info", Category: "upload", Message: "Google Photos upload started",
 		Fields: map[string]any{"album": album, "items": total},
 	})
+	activity.snap.UpdatedAt = nowUTC()
+	activity.notifyLocked()
+}
+
+// SetUploadDetail updates the live status text for the active upload run.
+func SetUploadDetail(detail string) {
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	activity.snap.UploadDetail = detail
+	activity.snap.UpdatedAt = nowUTC()
+	activity.notifyLocked()
+}
+
+// RecordUploadSkipped counts one skipped item in the active upload progress bar.
+func RecordUploadSkipped() {
+	activity.mu.Lock()
+	defer activity.mu.Unlock()
+	activity.snap.UploadProcessed++
 	activity.snap.UpdatedAt = nowUTC()
 	activity.notifyLocked()
 }
@@ -255,6 +336,7 @@ func FinishUpload(album string, uploaded, failed int) {
 	defer activity.mu.Unlock()
 	activity.snap.UploadRunning = false
 	activity.snap.UploadAlbum = album
+	activity.snap.UploadDetail = ""
 	activity.snap.Uploaded = uploaded
 	activity.snap.UploadFailed = failed
 	if activity.snap.UploadTotal > 0 {

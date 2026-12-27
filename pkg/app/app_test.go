@@ -18,6 +18,7 @@ import (
 	"warreth.dev/gphotos2immich/pkg/googlephotos"
 	"warreth.dev/gphotos2immich/pkg/immich"
 	"warreth.dev/gphotos2immich/pkg/redact"
+	"warreth.dev/gphotos2immich/pkg/upload"
 )
 
 func TestTriggerSync(t *testing.T) {
@@ -836,4 +837,104 @@ func TestApplyDescriptionUpdateSetsTimezoneOnlyWhenMissing(t *testing.T) {
 			t.Fatalf("PUT body = %#v", puts[0])
 		}
 	})
+}
+
+func TestProcessItemKeepsOriginalOnRoundTrip(t *testing.T) {
+	checksumStd := "Q1vkRe74N3bKOqqanVPowdIGU9E="
+	dedupKeyURL := "Q1vkRe74N3bKOqqanVPowdIGU9E"
+
+	t.Run("shared album original checksum match skips download", func(t *testing.T) {
+		app := newTestApp(t, "http://127.0.0.1:1")
+		albumIdx := immich.NewAssetIndex()
+		albumIdx.AddChecksum(checksumStd, "partner-original")
+		owner := &importOwner{client: app.Client, id: "me", scope: "s", assets: immich.NewAssetIndex()}
+		p := googlephotos.Photo{ID: "gp-copy-1", URL: "http://127.0.0.1:1/never", DedupKey: dedupKeyURL}
+
+		id, uploaded, down, _, err := app.processItem(context.Background(), app.Config(), owner, p, "Shared", "url", albumIdx)
+		if err != nil || uploaded || id != "" || down != 0 {
+			t.Fatalf("expected skip keeping original, got id=%q uploaded=%v down=%d err=%v", id, uploaded, down, err)
+		}
+	})
+
+	t.Run("upload state media key match skips download", func(t *testing.T) {
+		app := newTestApp(t, "http://127.0.0.1:1")
+		app.UploadState = upload.NewState(t.TempDir() + "/upload-state.json")
+		app.UploadState.Set("album-1", "orig-1", upload.AssetState{
+			GoogleMediaKey: "gp-uploaded-1",
+			Status:         "uploaded",
+		})
+		owner := &importOwner{client: app.Client, id: "me", scope: "s", assets: immich.NewAssetIndex()}
+		p := googlephotos.Photo{ID: "gp-uploaded-1", URL: "http://127.0.0.1:1/never"}
+
+		id, uploaded, down, _, err := app.processItem(context.Background(), app.Config(), owner, p, "Shared", "url", immich.NewAssetIndex())
+		if err != nil || uploaded || id != "" || down != 0 {
+			t.Fatalf("expected skip for sync-back item, got id=%q uploaded=%v down=%d err=%v", id, uploaded, down, err)
+		}
+	})
+
+	t.Run("upload state checksum match skips download", func(t *testing.T) {
+		app := newTestApp(t, "http://127.0.0.1:1")
+		app.UploadState = upload.NewState(t.TempDir() + "/upload-state.json")
+		app.UploadState.Set("album-1", "orig-2", upload.AssetState{
+			Checksum: checksumStd,
+			Status:   "uploaded",
+		})
+		owner := &importOwner{client: app.Client, id: "me", scope: "s", assets: immich.NewAssetIndex()}
+		p := googlephotos.Photo{ID: "gp-other-id", URL: "http://127.0.0.1:1/never", DedupKey: dedupKeyURL}
+
+		id, uploaded, down, _, err := app.processItem(context.Background(), app.Config(), owner, p, "Shared", "url", immich.NewAssetIndex())
+		if err != nil || uploaded || id != "" || down != 0 {
+			t.Fatalf("expected skip for sync-back checksum match, got id=%q uploaded=%v down=%d err=%v", id, uploaded, down, err)
+		}
+	})
+}
+
+func TestWarnIfTrashedDuplicate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/assets/trashed-1":
+			fmt.Fprint(w, `{"id":"trashed-1","isTrashed":true}`)
+		case "/assets/active-1":
+			fmt.Fprint(w, `{"id":"active-1","isTrashed":false}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	var buf bytes.Buffer
+	app := newTestApp(t, server.URL)
+	app.Logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	app.warnIfTrashedDuplicate(context.Background(), app.Client, immich.NewAssetIndex(), "trashed-1", "gp_1.jpg")
+	if !strings.Contains(buf.String(), "Trash/Bin") || !strings.Contains(buf.String(), "trashed-1") {
+		t.Fatalf("expected Trash/Bin warning, got %q", buf.String())
+	}
+
+	buf.Reset()
+	app.warnIfTrashedDuplicate(context.Background(), app.Client, immich.NewAssetIndex(), "active-1", "gp_2.jpg")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no warning for non-trashed asset, got %q", buf.String())
+	}
+
+	buf.Reset()
+	global := immich.NewAssetIndex()
+	global.Add("trashed-1", "gp_1.jpg", "IMAGE", "")
+	app.warnIfTrashedDuplicate(context.Background(), app.Client, global, "trashed-1", "gp_1.jpg")
+	if buf.Len() != 0 {
+		t.Fatalf("expected no API call/warning when asset is in global index, got %q", buf.String())
+	}
+}
+
+func TestMaybeQueueDescriptionUsesAlbumIndex(t *testing.T) {
+	app := newTestApp(t, "http://127.0.0.1:1")
+	app.Cfg.UpdateExistingMetadata = true
+	albumIdx := immich.NewAssetIndex()
+	albumIdx.Descriptions["a1"] = "Photographer: Alice\n\nSource Album: Test (url)"
+	p := googlephotos.Photo{Photographer: "Alice"}
+	app.maybeQueueDescription(app.Config(), app.Client, "a1", p, "Test", "url", nil, albumIdx)
+	if len(app.descriptionCh) != 0 {
+		t.Fatalf("expected description already present in album index not to be queued, got %d", len(app.descriptionCh))
+	}
 }

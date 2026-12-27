@@ -25,6 +25,7 @@ import (
 	"warreth.dev/gphotos2immich/pkg/state"
 	"warreth.dev/gphotos2immich/pkg/syncback"
 	"warreth.dev/gphotos2immich/pkg/tzrepair"
+	"warreth.dev/gphotos2immich/pkg/upload"
 )
 
 type App struct {
@@ -33,6 +34,7 @@ type App struct {
 	GPClient       *googlephotos.Client
 	Logger         *slog.Logger
 	State          *state.SyncState
+	UploadState    *upload.State
 	SyncBack       *syncback.Service
 	PrivateImport  *privateimport.Manager
 	TimezoneRepair *tzrepair.Manager
@@ -96,9 +98,14 @@ func New(cfg *config.Config) (*App, error) {
 		configCh:      make(chan struct{}, 1),
 	}
 	webClient := gphotosweb.NewClient(cfg.EffectiveWebCookiesFile())
+	uploadState := upload.NewState(filepath.Join(dataDir, "upload-state.json"))
+	if err := uploadState.Load(); err != nil {
+		logger.Warn("Could not load upload state", "error", err)
+	}
+	application.UploadState = uploadState
 	application.Notifier = notify.New(client, cfg.Notifications, logger)
 	application.applyNotificationTarget(cfg)
-	application.SyncBack = NewSyncBack(cfg, syncState, logger, application.Notifier, webClient)
+	application.SyncBack = newSyncBackWithState(cfg, syncState, uploadState, logger, application.Notifier, webClient)
 	application.PrivateImport = privateimport.NewManager(&privateimport.Service{
 		Web:         webClient,
 		Immich:      client,
@@ -375,13 +382,18 @@ func (a *App) queueUploadDescription(cfg *config.Config, client *immich.Client, 
 	})
 }
 
-func (a *App) maybeQueueDescription(cfg *config.Config, client *immich.Client, assetID string, p googlephotos.Photo, albumTitle, albumURL string, globalAssets *immich.AssetIndex) {
+func (a *App) maybeQueueDescription(cfg *config.Config, client *immich.Client, assetID string, p googlephotos.Photo, albumTitle, albumURL string, globalAssets, albumAssets *immich.AssetIndex) {
 	if cfg == nil || !cfg.UpdateExistingMetadata || assetID == "" {
 		return
 	}
 	description := buildDescription(p, albumTitle, albumURL)
 	if description == "" {
 		return
+	}
+	if albumAssets != nil {
+		if current, ok := albumAssets.Descriptions[assetID]; ok && descriptionAlreadySet(current, p.Photographer) {
+			return
+		}
 	}
 	if globalAssets != nil {
 		if current, ok := globalAssets.Descriptions[assetID]; ok && descriptionAlreadySet(current, p.Photographer) {
@@ -797,8 +809,14 @@ func (a *App) prefetchAlbumAssets(ctx context.Context, albumID string, owner *im
 	}
 	index := immich.NewAssetIndex()
 	for _, asset := range album.Assets {
+		// Index checksums across all album assets (including other users in a
+		// shared Immich album) so sync-back originals are never duplicated.
+		index.AddChecksum(asset.Checksum, asset.Id)
 		if owner.id == "" || asset.OwnerID == "" || asset.OwnerID == owner.id {
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, "")
+			if asset.Description != "" {
+				index.Descriptions[asset.Id] = asset.Description
+			}
 			index.Meta[asset.Id] = immich.AssetMeta{
 				Type:             asset.Type,
 				FileCreatedAt:    asset.FileCreatedAt,
@@ -822,18 +840,28 @@ type albumRunResult struct {
 func (a *App) processAlbum(ctx context.Context, cfg *config.Config, ac config.GooglePhotosConfig, owner *importOwner) albumRunResult {
 	logger := a.Logger.With("album_ref", redact.Ref(ac.URL))
 	logger.Info("Syncing Google Photos Album")
+	label := redact.AlbumLabel(ac.AlbumName, ac.URL)
 	if owner.err != nil {
-		label := redact.AlbumLabel(ac.AlbumName, ac.URL)
 		progress.FailAlbum(label, owner.err)
 		return albumRunResult{Album: label, Err: owner.err}
 	}
 
-	album, err := googlephotos.ScrapeAlbum(ctx, a.GPClient, ac.URL)
+	progress.SetAlbumPhase(label, "scraping", "Fetching Google Photos album...")
+	album, err := googlephotos.ScrapeAlbumWithProgress(ctx, a.GPClient, ac.URL, func(page, items int) {
+		progress.SetAlbumPhase(label, "scraping", fmt.Sprintf("Fetching page %d (%d items)...", page+1, items))
+	})
 	if err != nil {
 		logger.Error("Error scraping album", "error", err)
-		label := redact.AlbumLabel(ac.AlbumName, ac.URL)
 		progress.FailAlbum(label, err)
 		return albumRunResult{Album: label, Err: err}
+	}
+
+	albumTitle := album.Title
+	if ac.AlbumName != "" {
+		albumTitle = ac.AlbumName
+	}
+	if albumTitle != "" && albumTitle != label {
+		progress.RenameAlbum(label, albumTitle)
 	}
 
 	return a.importAlbum(ctx, cfg, ac, owner, album, logger)
@@ -855,6 +883,7 @@ func (a *App) importAlbum(ctx context.Context, cfg *config.Config, ac config.Goo
 		return albumRunResult{Album: albumTitle}
 	}
 
+	progress.SetAlbumPhase(albumTitle, "matching", "Checking existing Immich photos...")
 	albumId, err := a.resolveAlbumID(ctx, ac, albumTitle, logger, owner)
 	if err != nil {
 		logger.Error("Error resolving album", "error", err)
@@ -978,7 +1007,7 @@ func (a *App) importAlbum(ctx context.Context, cfg *config.Config, ac config.Goo
 
 		// Update progress tracker
 		tracker.RecordItem(res.BytesDownloaded, res.BytesUploaded, wasAdded, wasSkipped, wasFailed)
-		progress.RecordImport(albumTitle, wasAdded, wasSkipped, wasFailed)
+		progress.RecordImportBytes(albumTitle, wasAdded, wasSkipped, wasFailed, res.BytesDownloaded, res.BytesUploaded)
 
 		// Keep failed IDs until finalization without holding up later batches.
 		if processed%flushInterval == 0 {
@@ -1060,7 +1089,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 		a.Logger.Debug("Asset already in album (Immich album lookup)", "id", assetId, "filename", baseName)
 		a.State.Set(stateKey, assetId)
 		a.TimezoneRepair.Record(client, assetId, albumTitle, p, assetMetaFromIndexes(assetId, globalAssets, albumAssets))
-		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
+		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets, albumAssets)
 		return "", false, 0, 0, nil
 	}
 
@@ -1070,8 +1099,40 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 		a.Logger.Debug("Asset exists in Immich (global search), adding to album", "id", assetId, "filename", baseName)
 		a.State.Set(stateKey, assetId)
 		a.TimezoneRepair.Record(client, assetId, albumTitle, p, assetMetaFromIndexes(assetId, globalAssets, albumAssets))
-		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
+		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets, albumAssets)
 		return assetId, false, 0, 0, nil
+	}
+
+	// Keep original Immich assets on sync-back round-trips: if the same bytes
+	// are already in this Immich album (even owned by another user in a shared
+	// album), or were uploaded to Google Photos by sync-back, never re-import.
+	if p.DedupKey != "" {
+		if origID, exists := albumAssets.FindByChecksum(p.DedupKey); exists {
+			a.Logger.Debug("Original asset already in Immich album (checksum match), keeping original",
+				"id", origID, "filename", baseName)
+			return "", false, 0, 0, nil
+		}
+	}
+	if a.UploadState != nil {
+		if origID, exists := a.UploadState.HasGoogleMediaKey(p.ID); exists {
+			a.Logger.Debug("Skipping item uploaded to Google Photos by sync-back (keeping original Immich asset)",
+				"id", origID, "gp_item_id", p.ID)
+			return "", false, 0, 0, nil
+		}
+		if p.DedupKey != "" {
+			if origID, exists := a.UploadState.HasChecksum(p.DedupKey); exists {
+				a.Logger.Debug("Skipping item uploaded to Google Photos by sync-back (checksum match, keeping original)",
+					"id", origID, "gp_item_id", p.ID)
+				return "", false, 0, 0, nil
+			}
+		}
+	}
+	if p.DedupKey != "" {
+		if origID, exists := globalAssets.FindByChecksum(p.DedupKey); exists {
+			a.Logger.Debug("Original asset exists in Immich library (checksum match), adding to album",
+				"id", origID, "filename", baseName)
+			return origID, false, 0, 0, nil
+		}
 	}
 
 	// Persistent local state catches assets uploaded under a different
@@ -1082,7 +1143,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 	case stateUse:
 		a.Logger.Debug("Asset found in persistent dedup cache", "id", stateAssetID, "filename", baseName)
 		a.TimezoneRepair.Record(client, stateAssetID, albumTitle, p, assetMetaFromIndexes(stateAssetID, globalAssets, albumAssets))
-		a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets)
+		a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets, albumAssets)
 		if albumAssets != nil && albumAssets.IDs[stateAssetID] {
 			return "", false, 0, 0, nil
 		}
@@ -1134,7 +1195,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 		if (downloadedIsVideo && stateType == "VIDEO") || (!downloadedIsVideo && stateType == "IMAGE") {
 			a.Logger.Debug("Downloaded media matches existing state asset, skipping upload",
 				"id", stateAssetID, "filename", baseName)
-			a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets)
+			a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets, albumAssets)
 			return stateAssetID, false, bytesDownloaded, 0, nil
 		}
 	}
@@ -1265,6 +1326,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 			a.State.Set(stateKey, uploadedId)
 			a.queueUploadDescription(cfg, client, uploadedId, description, p, false, isDup)
 			if isDup {
+				a.warnIfTrashedDuplicate(ctx, client, globalAssets, uploadedId, filename)
 				a.Logger.Debug("Motion photo deduplicated by Immich", "filename", filename, "id", uploadedId)
 				return uploadedId, false, bytesDownloaded, bytesUploaded, nil
 			}
@@ -1289,12 +1351,23 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 	a.queueUploadDescription(cfg, client, uploadedId, description, p, isVideo, isDup)
 
 	if isDup {
+		a.warnIfTrashedDuplicate(ctx, client, globalAssets, uploadedId, filename)
 		a.Logger.Debug("Asset deduplicated by Immich", "filename", filename, "id", uploadedId)
 		return uploadedId, false, bytesDownloaded, bytesUploaded, nil
 	}
 
 	a.Logger.Debug("Uploaded item", "filename", filename, "id", uploadedId)
 	return uploadedId, true, bytesDownloaded, bytesUploaded, nil
+}
+
+func (a *App) warnIfTrashedDuplicate(ctx context.Context, client *immich.Client, globalAssets *immich.AssetIndex, uploadedId, filename string) {
+	if uploadedId == "" || (globalAssets != nil && globalAssets.IDs[uploadedId]) {
+		return
+	}
+	if asset, err := client.GetAsset(ctx, uploadedId); err == nil && asset != nil && asset.IsTrashed {
+		a.Logger.Warn("Immich deduplicated upload against an asset in the Trash/Bin; restore it from Trash or empty Trash to re-import",
+			"asset_id", uploadedId, "filename", filename)
+	}
 }
 
 func findIndexedAsset(index *immich.AssetIndex, baseName string, isVideo bool) (string, bool) {

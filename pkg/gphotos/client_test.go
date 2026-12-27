@@ -65,6 +65,13 @@ cat <<'JSON'
       "isLivePhoto": true
     }
   ],
+  "warnings": [
+    {
+      "paths": ["/staging/a.jpg"],
+      "code": "live_photo_warning",
+      "message": "missing still-image-time"
+    }
+  ],
   "album": {
     "name": "AF1QipAlbum",
     "itemsAdded": 1,
@@ -86,6 +93,9 @@ JSON`)
 	if len(results) != 1 || results[0].MediaKey != "AF1QipMedia" || !results[0].IsLivePhoto {
 		t.Fatalf("results = %#v", results)
 	}
+	if !strings.Contains(results[0].Warning, "live_photo_warning: missing still-image-time") {
+		t.Fatalf("warning = %q", results[0].Warning)
+	}
 
 	raw, err := os.ReadFile(argsFile)
 	if err != nil {
@@ -97,6 +107,8 @@ JSON`)
 		"--album", "AF1QipAlbum",
 		"--use-quota",
 		"--pair-live-photos",
+		"--ignore-apple-metadata",
+		"--update-existing-photos-to-live",
 		"--no-tui",
 		"--threads", "2",
 	} {

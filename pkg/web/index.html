@@ -344,7 +344,68 @@
             height: 100%;
             background: var(--accent);
             width: 0;
-            transition: width .3s ease;
+            transition: width .15s linear;
+        }
+
+        .progress-fill.indeterminate {
+            width: 35% !important;
+            animation: progressSlide 1.25s ease-in-out infinite;
+        }
+
+        @keyframes progressSlide {
+            0% { transform: translateX(-100%); }
+            100% { transform: translateX(300%); }
+        }
+
+        .active-albums {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            margin-top: 12px;
+        }
+
+        .active-album-item {
+            padding: 10px 12px;
+            border: 1px solid var(--border);
+            border-radius: 9px;
+            background: var(--surface-2);
+        }
+
+        .active-album-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            margin-bottom: 6px;
+            font-size: 12.5px;
+        }
+
+        .active-album-name {
+            font-weight: 600;
+            color: var(--text);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .active-album-phase {
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--accent);
+            background: var(--accent-soft);
+            padding: 1px 7px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }
+
+        .active-album-meta {
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+            margin-top: 5px;
+            font-size: 11.5px;
+            color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
         }
 
         .status-meta {
@@ -1644,6 +1705,7 @@
                                     <span id="statusItems">0 / 0 items</span>
                                     <span id="statusPercentSmall">0%</span>
                                 </div>
+                                <div class="active-albums" id="overviewActiveAlbums" style="display:none"></div>
                                 <div class="status-times">
                                     <div><span class="muted">Last run</span><strong id="statusLastRun">Never</strong></div>
                                     <div><span class="muted">Next run</span><strong id="statusNextRun">Pending</strong></div>
@@ -2221,8 +2283,7 @@
                                 <div class="activity-label"><span>Import</span><span id="activityAlbumsText">0 / 0 albums</span></div>
                                 <div class="progress"><div class="progress-fill" id="activityAlbumsBar"></div></div>
                                 <div class="activity-detail" id="activityImportText">No album is importing</div>
-                                <div class="progress" style="margin-top:8px"><div class="progress-fill" id="activityImportBar"></div></div>
-                                <div class="activity-detail" id="activityImportDetail">0 / 0 items</div>
+                                <div class="active-albums" id="activityActiveAlbums" style="display:none"></div>
                             </div>
                             <div class="activity-block" id="activityUploadRow" style="display:none">
                                 <div class="activity-label"><span>Google Photos</span><span id="activityUploadText">0 / 0 items</span></div>
@@ -2241,7 +2302,7 @@
 
                     <div class="card">
                         <div class="card-header">
-                            <div><h3>Event stream</h3><p>Newest events at the bottom. Filter or pause while you inspect a failure.</p></div>
+                            <div><h3>Event stream</h3><p>Newest events at the top. Filter or pause while you inspect a failure.</p></div>
                             <span class="muted" id="activityEventsCount">0 events</span>
                         </div>
                         <div class="activity-toolbar">
@@ -2253,7 +2314,8 @@
                             </div>
                             <input class="input activity-search" id="activitySearch" type="search" placeholder="Search events" aria-label="Search events">
                             <label class="inline-check"><input type="checkbox" id="activityPause"> Pause</label>
-                            <label class="inline-check"><input type="checkbox" id="activityAutoScroll" checked> Auto-scroll</label>
+                            <label class="inline-check"><input type="checkbox" id="activityAutoScroll" checked> Follow newest</label>
+                            <button class="btn btn-secondary btn-sm" type="button" id="activityJumpTop" style="display:none" onclick="jumpEventsToTop()">Jump to newest</button>
                             <button class="btn btn-ghost btn-sm" type="button" onclick="copyEvents()">Copy</button>
                         </div>
                         <div class="event-list" id="activityEvents" role="log" aria-live="off"></div>
@@ -2262,14 +2324,15 @@
 
                     <div class="card">
                         <div class="card-header">
-                            <div><h3>Raw log output</h3><p>The terminal view, kept for debugging.</p></div>
+                            <div><h3>Raw log output</h3><p>Newest lines at the top. Updates live while open.</p></div>
                             <div class="button-row">
+                                <label class="inline-check"><input type="checkbox" id="rawLogsNewestFirst" checked onchange="renderRawLogs()"> Newest first</label>
                                 <button class="btn btn-secondary btn-sm" type="button" onclick="refreshLogs()">Refresh</button>
                                 <button class="btn btn-ghost btn-sm" type="button" onclick="copyLogs()">Copy</button>
                                 <span class="muted" id="logsUpdated"></span>
                             </div>
                         </div>
-                        <details>
+                        <details id="rawLogsDetails">
                             <summary>Show raw logs</summary>
                             <pre class="log-view" id="appLogs" style="margin-top:12px">Open this panel to load the raw logs.</pre>
                         </details>
@@ -2532,28 +2595,28 @@
         };
 
         // Bump APP_VERSION and add the user-facing changes when a release ships.
-        const APP_VERSION = '1.14.7';
+        const APP_VERSION = '1.14.8';
         let setupSignature = '';
         const WHATS_NEW = [
             {
-                title: 'Timezone sync fix',
-                body: 'New imports now keep the capture timezone from Google Photos when a photo or video does not already include one in EXIF. Files that already have a real timezone stay untouched.'
+                title: 'Timezone fix waits for full scan',
+                body: 'The existing-photo timezone prompt now waits until all albums finish scanning before showing counts and starting bulk updates, preventing partial numbers mid-sync.'
             },
             {
-                title: 'Fix existing photos prompt',
-                body: 'After syncing, the Overview page checks if previously imported photos are missing a timezone (or videos are stuck on UTC) and lets you apply the fix in bulk with an estimated duration.'
+                title: 'Sync-back duplicate prevention & Trash warning',
+                body: 'Round-tripped sync-back items now match by Google Photos SHA-1 dedup key and upload state so original Immich assets are always kept. Re-imports that hit an asset in Immich\'s Trash/Bin now log a clear warning.'
             },
             {
-                title: 'Upload routing preview',
-                body: 'Advanced mode shows which Google account receives each Immich user\'s photos, following the strict or fallback rule. The preview updates as you change the toggle.'
+                title: 'Live Photo download & upload fixes',
+                body: 'Improved Apple Live Photo detection and QuickTime sniffing on download, and fixed gotohp Live Photo pairing flags, warning logging, and .mov-only sidecar staging on upload.'
             },
             {
-                title: 'Strict matching for unlinked accounts',
-                body: 'A mapped Immich user without a linked Google Photos account now counts as unmapped: strict mode skips those photos, fallback mode uses the default Google account.'
+                title: 'Faster syncs & performance improvements',
+                body: 'Album resolution now reads only page 1 with a 10-minute cache, dedup state skips unnecessary disk rewrites, upload lookups use O(1) indexes, and existing album descriptions are cached to avoid redundant updates.'
             },
             {
-                title: 'Clear upload permission error',
-                body: 'When the Immich API key cannot download original photos, the upload stops at the first file and says that the key needs the Download assets (asset.download) permission. It no longer reports one failure per photo without a reason.'
+                title: 'Live progress bars & newest-first logs',
+                body: 'Faster 100ms live updates with per-album phases, transfer rates, and ETAs, plus newest-first Event stream and Raw logs with smart auto-scroll and a Jump to newest button.'
             }
         ];
 
@@ -5401,8 +5464,91 @@
             pill.innerHTML = `<span class="status-dot"></span>${label}`;
         }
 
+        function formatBytesShort(bytes) {
+            const b = Number(bytes || 0);
+            if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+            if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+            if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
+            return `${b} B`;
+        }
+
+        function albumPhaseLabel(phase) {
+            switch (phase) {
+                case 'scraping': return 'Scraping';
+                case 'matching': return 'Matching';
+                case 'finalizing': return 'Finalizing';
+                case 'syncing': return 'Syncing';
+                default: return 'Working';
+            }
+        }
+
+        function albumRateText(album) {
+            if (!album || !album.total || !album.processed || isZeroTime(album.startedAt)) return '';
+            const elapsed = (Date.now() - new Date(album.startedAt).getTime()) / 1000;
+            if (elapsed < 1) return '';
+            const parts = [];
+            const down = album.bytesDownloaded || 0;
+            if (down > 0) parts.push(`↓ ${formatBytesShort(down / elapsed)}/s`);
+            const remaining = album.total - album.processed;
+            if (remaining > 0) {
+                const eta = Math.ceil((remaining / album.processed) * elapsed);
+                parts.push(`ETA ${formatEta(eta)}`);
+            }
+            return parts.join(' · ');
+        }
+
+        function renderActiveAlbums(container, albums) {
+            if (!container) return;
+            if (!albums || !albums.length) {
+                container.style.display = 'none';
+                container.innerHTML = '';
+                return;
+            }
+            container.style.display = 'flex';
+            container.innerHTML = '';
+            for (const album of albums) {
+                const row = document.createElement('div');
+                row.className = 'active-album-item';
+
+                const head = document.createElement('div');
+                head.className = 'active-album-head';
+                const name = document.createElement('span');
+                name.className = 'active-album-name';
+                name.textContent = album.name || 'Album';
+                const phase = document.createElement('span');
+                phase.className = 'active-album-phase';
+                phase.textContent = albumPhaseLabel(album.phase);
+                head.append(name, phase);
+
+                const track = document.createElement('div');
+                track.className = 'progress';
+                const fill = document.createElement('div');
+                const indeterminate = album.phase === 'scraping' || album.phase === 'matching' || !(album.total > 0);
+                fill.className = 'progress-fill' + (indeterminate ? ' indeterminate' : '');
+                const pct = album.total > 0 ? Math.min(100, Math.round((album.processed / album.total) * 100)) : 0;
+                if (!indeterminate) fill.style.width = pct + '%';
+                track.appendChild(fill);
+
+                const meta = document.createElement('div');
+                meta.className = 'active-album-meta';
+                const left = document.createElement('span');
+                if (indeterminate) {
+                    left.textContent = album.detail || 'Working...';
+                } else {
+                    left.textContent = `${album.processed} / ${album.total} · +${album.added || 0} =${album.skipped || 0}${album.failed ? ` ✗${album.failed}` : ''}`;
+                }
+                const right = document.createElement('span');
+                right.textContent = indeterminate ? '' : (albumRateText(album) || `${pct}%`);
+                meta.append(left, right);
+
+                row.append(head, track, meta);
+                container.appendChild(row);
+            }
+        }
+
         function updateOverview(snap, immichUser) {
-            const active = snap.activeAlbums && snap.activeAlbums.length ? snap.activeAlbums[0] : null;
+            const activeAlbums = snap.activeAlbums || [];
+            const active = activeAlbums.length ? activeAlbums[0] : null;
             const syncing = !!snap.running || !!snap.uploadRunning;
             const label = syncing ? (snap.uploadRunning && !snap.running ? 'Uploading' : 'Syncing') : 'Idle';
             const pillClass = syncing ? 'pill pill-accent' : 'pill pill-muted';
@@ -5413,54 +5559,76 @@
             $('syncStateText').textContent = label;
 
             let albumName = '';
-            if (active) albumName = active.name;
+            if (activeAlbums.length === 1) albumName = active.name;
+            else if (activeAlbums.length > 1) albumName = `${activeAlbums.length} albums syncing`;
             else if (snap.uploadRunning) albumName = snap.uploadAlbum || '';
             $('statusAlbum').textContent = albumName || 'No album is syncing';
             $('statusAlbum').classList.toggle('muted', !albumName);
 
+            const bar = $('statusProgressBar');
             let percent = 0;
-            if (active && active.total > 0) percent = Math.round((active.processed / active.total) * 100);
-            else if (!active && snap.uploadTotal > 0) percent = Math.round((snap.uploadProcessed / snap.uploadTotal) * 100);
-            percent = Math.max(0, Math.min(100, percent));
-            $('statusProgressBar').style.width = percent + '%';
-            $('statusPercent').textContent = percent + '%';
-            $('statusPercentSmall').textContent = percent + '%';
-            if (active) {
-                $('statusItems').textContent = `${active.processed} / ${active.total} items`;
+            let indeterminate = false;
+            if (snap.running && (snap.albumsTotal || 0) > 0) {
+                let fractional = snap.albumsDone || 0;
+                for (const a of activeAlbums) {
+                    if (a.total > 0) fractional += Math.min(1, a.processed / a.total);
+                }
+                percent = Math.round((fractional / snap.albumsTotal) * 100);
+                if (activeAlbums.length > 0 && activeAlbums.every(a => a.phase === 'scraping' || a.phase === 'matching' || !(a.total > 0)) && fractional === 0) {
+                    indeterminate = true;
+                }
+            } else if (active && active.total > 0) {
+                percent = Math.round((active.processed / active.total) * 100);
             } else if (snap.uploadRunning) {
-                $('statusItems').textContent = `${snap.uploadProcessed} / ${snap.uploadTotal} items`;
+                if (snap.uploadTotal > 0) percent = Math.round((snap.uploadProcessed / snap.uploadTotal) * 100);
+                else indeterminate = true;
+            }
+            percent = Math.max(0, Math.min(100, percent));
+            bar.classList.toggle('indeterminate', indeterminate);
+            if (!indeterminate) bar.style.width = percent + '%';
+            $('statusPercent').textContent = indeterminate ? '…' : (percent + '%');
+            $('statusPercentSmall').textContent = indeterminate ? 'Working…' : (percent + '%');
+
+            if (activeAlbums.length > 0) {
+                if (snap.albumsTotal > 1) {
+                    $('statusItems').textContent = `${snap.albumsDone || 0} / ${snap.albumsTotal} albums · +${snap.added || 0} added · ${snap.skipped || 0} skipped`;
+                } else if (active.total > 0) {
+                    const rate = albumRateText(active);
+                    $('statusItems').textContent = `${active.processed} / ${active.total} items${rate ? ' · ' + rate : ''}`;
+                } else {
+                    $('statusItems').textContent = active.detail || 'Preparing album...';
+                }
+            } else if (snap.uploadRunning) {
+                $('statusItems').textContent = snap.uploadDetail || `${snap.uploadProcessed} / ${snap.uploadTotal} items`;
             } else {
                 $('statusItems').textContent = '0 / 0 items';
             }
+
+            renderActiveAlbums($('overviewActiveAlbums'), snap.running ? activeAlbums : []);
             $('statusLastRun').textContent = isZeroTime(snap.lastRun) ? 'Never' : formatDate(snap.lastRun, 'Never');
             $('statusNextRun').textContent = isZeroTime(snap.nextRun) ? 'Pending' : formatDate(snap.nextRun, 'Pending');
             if (immichUser) $('statUser').textContent = immichUser;
-            $('statusSideNote').textContent = active
-                ? 'Live progress of the current album'
+            $('statusSideNote').textContent = activeAlbums.length
+                ? (snap.albumsTotal > 1 ? 'Overall progress across albums' : 'Live progress of the current album')
                 : (snap.uploadRunning ? 'Live progress of the Google Photos upload' : 'Waiting for the next run');
             $('statusUpdated').textContent = live.connected ? 'Live' : 'Updated ' + new Date().toLocaleTimeString();
         }
 
         function updateActivityCard(snap) {
-            const active = snap.activeAlbums && snap.activeAlbums.length ? snap.activeAlbums[0] : null;
+            const activeAlbums = snap.activeAlbums || [];
             const albumsTotal = snap.albumsTotal || 0;
             const albumsDone = snap.albumsDone || 0;
-            const albumPercent = albumsTotal > 0 ? Math.round((albumsDone / albumsTotal) * 100) : 0;
+            let fractional = albumsDone;
+            for (const a of activeAlbums) {
+                if (a.total > 0) fractional += Math.min(1, a.processed / a.total);
+            }
+            const albumPercent = albumsTotal > 0 ? Math.round((fractional / albumsTotal) * 100) : 0;
             $('activityAlbumsBar').style.width = Math.min(100, albumPercent) + '%';
             $('activityAlbumsText').textContent = `${albumsDone} / ${albumsTotal} albums`;
-
-            if (active) {
-                const extra = snap.activeAlbums.length > 1 ? ` +${snap.activeAlbums.length - 1} more` : '';
-                const itemPercent = active.total > 0 ? Math.round((active.processed / active.total) * 100) : 0;
-                $('activityImportText').textContent = active.name + extra;
-                $('activityImportBar').style.width = Math.min(100, itemPercent) + '%';
-                $('activityImportDetail').textContent =
-                    `${active.processed} / ${active.total} items · ${active.added} added · ${active.skipped} skipped · ${active.failed} failed`;
-            } else {
-                $('activityImportText').textContent = snap.running ? 'Preparing albums...' : 'No album is importing';
-                $('activityImportBar').style.width = '0%';
-                $('activityImportDetail').textContent = '0 / 0 items';
-            }
+            $('activityImportText').textContent = activeAlbums.length
+                ? `${activeAlbums.length} active ${activeAlbums.length === 1 ? 'album' : 'albums'}`
+                : (snap.running ? 'Preparing albums...' : 'No album is importing');
+            renderActiveAlbums($('activityActiveAlbums'), activeAlbums);
 
             const showUpload = !!snap.uploadRunning || !isZeroTime(snap.uploadStartedAt) || (snap.uploadTotal || 0) > 0;
             $('activityUploadRow').style.display = showUpload ? 'block' : 'none';
@@ -5468,10 +5636,14 @@
                 const uploadTotal = snap.uploadTotal || 0;
                 const uploadProcessed = snap.uploadProcessed || 0;
                 const uploadPercent = uploadTotal > 0 ? Math.round((uploadProcessed / uploadTotal) * 100) : 0;
-                $('activityUploadBar').style.width = Math.min(100, uploadPercent) + '%';
+                const uBar = $('activityUploadBar');
+                const uploadingBatch = !!snap.uploadRunning && !!(snap.uploadDetail || '').startsWith('Uploading ');
+                uBar.classList.toggle('indeterminate', uploadingBatch);
+                if (!uploadingBatch) uBar.style.width = Math.min(100, uploadPercent) + '%';
                 $('activityUploadText').textContent = `${uploadProcessed} / ${uploadTotal} items`;
+                const detailPrefix = snap.uploadDetail ? `${snap.uploadDetail} · ` : '';
                 $('activityUploadDetail').textContent =
-                    `${snap.uploadAlbum || 'Google Photos'} · ${snap.uploaded || 0} uploaded · ${snap.uploadFailed || 0} failed`;
+                    `${detailPrefix}${snap.uploadAlbum || 'Google Photos'} · ${snap.uploaded || 0} uploaded · ${snap.uploadFailed || 0} failed`;
             }
 
             $('activityAdded').textContent = snap.added || 0;
@@ -5518,8 +5690,22 @@
                 .join(' · ');
         }
 
+        function jumpEventsToTop() {
+            const list = $('activityEvents');
+            if (!list) return;
+            list.scrollTop = 0;
+            const auto = $('activityAutoScroll');
+            if (auto) auto.checked = true;
+            const jump = $('activityJumpTop');
+            if (jump) jump.style.display = 'none';
+        }
+
         function renderEvents() {
             const list = $('activityEvents');
+            const prevTop = list.scrollTop;
+            const prevHeight = list.scrollHeight;
+            const stickTop = $('activityAutoScroll').checked && prevTop <= 24;
+
             const query = live.search.trim().toLowerCase();
             const filtered = live.events.filter(event => {
                 if (live.filter === 'errors' && event.level !== 'error' && event.level !== 'warning') return false;
@@ -5531,8 +5717,10 @@
                 }
                 return true;
             });
+            // Newest events at the top.
+            const ordered = filtered.slice().reverse();
             list.innerHTML = '';
-            for (const event of filtered) {
+            for (const event of ordered) {
                 const row = document.createElement('div');
                 row.className = `event-row level-${event.level || 'info'}`;
 
@@ -5562,8 +5750,10 @@
                 list.appendChild(row);
             }
             $('activityEventsEmpty').style.display = filtered.length ? 'none' : 'block';
-            if ($('activityAutoScroll').checked && !live.paused) {
-                requestAnimationFrame(() => { list.scrollTop = list.scrollHeight; });
+            if (stickTop) {
+                list.scrollTop = 0;
+            } else if (prevTop > 0 && list.scrollHeight > prevHeight) {
+                list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
             }
         }
 
@@ -5597,7 +5787,7 @@
                 return;
             }
             const hasCompleted = !isZeroTime(status.completedAt);
-            const show = !!status.running || (!status.dismissed && (status.affectedCount > 0 || hasCompleted));
+            const show = !!status.running || (!status.dismissed && !status.scanning && status.scanned && (status.affectedCount > 0 || hasCompleted));
             if (!show) {
                 card.style.display = 'none';
                 return;
@@ -5817,13 +6007,40 @@
             }
         }
 
+        let rawLogsCache = '';
+
+        function renderRawLogs() {
+            const pre = $('appLogs');
+            if (!pre) return;
+            if (!rawLogsCache) {
+                pre.textContent = 'No log output yet. Logs appear here after the app starts a sync.';
+                return;
+            }
+            const newestFirst = $('rawLogsNewestFirst') ? $('rawLogsNewestFirst').checked : true;
+            const prevTop = pre.scrollTop;
+            const prevHeight = pre.scrollHeight;
+            if (newestFirst) {
+                const lines = rawLogsCache.replace(/\r?\n$/, '').split(/\r?\n/);
+                pre.textContent = lines.reverse().join('\n');
+                if (prevTop <= 24) {
+                    pre.scrollTop = 0;
+                } else if (pre.scrollHeight > prevHeight) {
+                    pre.scrollTop = prevTop + (pre.scrollHeight - prevHeight);
+                }
+            } else {
+                const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight <= 24;
+                pre.textContent = rawLogsCache;
+                if (nearBottom) pre.scrollTop = pre.scrollHeight;
+            }
+        }
+
         async function refreshLogs() {
             const pre = $('appLogs');
             try {
                 const res = await fetch('/api/logs', { cache: 'no-store' });
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const text = await res.text();
-                pre.textContent = text || 'No log output yet. Logs appear here after the app starts a sync.';
+                rawLogsCache = await res.text();
+                renderRawLogs();
                 $('logsUpdated').textContent = 'Updated ' + new Date().toLocaleTimeString();
             } catch (err) {
                 pre.textContent = 'Could not load logs: ' + err.message;
@@ -6012,6 +6229,22 @@
             }
         });
 
+        $('activityEvents').addEventListener('scroll', () => {
+            const list = $('activityEvents');
+            const jump = $('activityJumpTop');
+            const atTop = list.scrollTop <= 24;
+            if (jump) jump.style.display = atTop ? 'none' : 'inline-flex';
+            const auto = $('activityAutoScroll');
+            if (auto) auto.checked = atTop;
+        });
+
+        const rawDetails = $('rawLogsDetails');
+        if (rawDetails) {
+            rawDetails.addEventListener('toggle', () => {
+                if (rawDetails.open) refreshLogs();
+            });
+        }
+
         renderWhatsNew();
         loadConfig();
         pollStatus();
@@ -6020,6 +6253,12 @@
         setInterval(() => {
             if (!live.connected) refreshActivity();
         }, 5000);
+        setInterval(() => {
+            const details = $('rawLogsDetails');
+            if (state.activeSection === 'logs' && details && details.open && !live.paused) {
+                refreshLogs();
+            }
+        }, 2000);
     </script>
 </body>
 </html>

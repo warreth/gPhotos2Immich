@@ -229,3 +229,28 @@ func TestManagerDismissPersists(t *testing.T) {
 		t.Fatal("expected dismissal to persist across restarts")
 	}
 }
+
+func TestManagerWaitsForScanBeforeExposingCountsOrStarting(t *testing.T) {
+	m := NewManager(filepath.Join(t.TempDir(), "tz.json"), 1, nil)
+	client := immich.NewClient("http://localhost:2283/api", "k", 1)
+	taken := time.Date(2025, 12, 27, 13, 0, 0, 0, time.UTC).In(time.FixedZone("", 3600))
+
+	m.BeginScan(true)
+	m.Record(client, "a1", "Album 1", googlephotos.Photo{TakenAt: taken, HasTimezone: true}, immich.AssetMeta{Type: "IMAGE", DateTimeOriginal: "2025-12-27T13:00:00Z"})
+
+	mid := m.Status()
+	if !mid.Scanning || mid.AffectedCount != 0 {
+		t.Fatalf("expected mid-scan counts to stay hidden, got %+v", mid)
+	}
+	if _, err := m.Start(context.Background()); err == nil {
+		t.Fatal("expected Start to reject while scanning is in progress")
+	}
+
+	m.Record(client, "a2", "Album 2", googlephotos.Photo{TakenAt: taken, HasTimezone: true}, immich.AssetMeta{Type: "IMAGE", DateTimeOriginal: "2025-12-27T13:00:00Z"})
+	m.FinishScan(true)
+
+	done := m.Status()
+	if done.Scanning || !done.Scanned || done.AffectedCount != 2 || done.AlbumCount != 2 {
+		t.Fatalf("expected final count after FinishScan, got %+v", done)
+	}
+}

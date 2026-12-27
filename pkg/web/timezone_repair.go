@@ -47,7 +47,7 @@ func (s *Server) handleTimezoneRepairApply(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		code := http.StatusBadRequest
-		if strings.Contains(err.Error(), "already running") {
+		if strings.Contains(err.Error(), "already running") || strings.Contains(err.Error(), "still running") {
 			code = http.StatusConflict
 		}
 		w.WriteHeader(code)

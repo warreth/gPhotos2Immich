@@ -3,6 +3,8 @@ package immich
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +53,7 @@ type AlbumAsset struct {
 	LocalDateTime    string    `json:"localDateTime"`
 	DateTimeOriginal string    `json:"dateTimeOriginal"`
 	TimeZone         string    `json:"timeZone"`
+	Description      string    `json:"description"`
 	Checksum         string    `json:"checksum"`
 	// OwnerID is the Immich user that owns the asset. It decides which Google
 	// account an asset is uploaded with.
@@ -93,6 +96,7 @@ type AssetIndex struct {
 	Images       map[string]string    // normalized Google item name -> image asset ID
 	Videos       map[string]string    // normalized Google item name -> video asset ID
 	VideoFiles   map[string]string    // full video filename -> video asset ID
+	Checksums    map[string]string    // normalized lowercase hex SHA-1 -> asset ID
 	IDs          map[string]bool      // every asset ID in the index
 	Types        map[string]string    // asset ID -> IMAGE or VIDEO
 	Descriptions map[string]string    // asset ID -> current description (optional)
@@ -106,11 +110,67 @@ func NewAssetIndex() *AssetIndex {
 		Images:       make(map[string]string),
 		Videos:       make(map[string]string),
 		VideoFiles:   make(map[string]string),
+		Checksums:    make(map[string]string),
 		IDs:          make(map[string]bool),
 		Types:        make(map[string]string),
 		Descriptions: make(map[string]string),
 		Meta:         make(map[string]AssetMeta),
 	}
+}
+
+// NormalizeChecksum converts a SHA-1 checksum encoded as hex, standard base64,
+// raw standard base64, URL base64, or raw URL base64 into lowercase hex.
+func NormalizeChecksum(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if len(raw) == 40 {
+		if b, err := hex.DecodeString(raw); err == nil && len(b) == 20 {
+			return hex.EncodeToString(b)
+		}
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) == 20 {
+			return hex.EncodeToString(b)
+		}
+	}
+	return ""
+}
+
+// AddChecksum records a normalized SHA-1 checksum -> asset ID mapping.
+func (i *AssetIndex) AddChecksum(checksum, id string) {
+	if i == nil || id == "" {
+		return
+	}
+	norm := NormalizeChecksum(checksum)
+	if norm == "" {
+		return
+	}
+	if i.Checksums == nil {
+		i.Checksums = make(map[string]string)
+	}
+	if _, exists := i.Checksums[norm]; !exists {
+		i.Checksums[norm] = id
+	}
+}
+
+// FindByChecksum returns the asset ID matching a SHA-1 checksum in any common encoding.
+func (i *AssetIndex) FindByChecksum(checksum string) (string, bool) {
+	if i == nil || len(i.Checksums) == 0 {
+		return "", false
+	}
+	norm := NormalizeChecksum(checksum)
+	if norm == "" {
+		return "", false
+	}
+	id, ok := i.Checksums[norm]
+	return id, ok
 }
 
 // NormalizeAssetName reduces an Immich filename to the stable Google item name
@@ -465,6 +525,7 @@ func (c *Client) ListAlbumAssets(ctx context.Context, albumId string) ([]AlbumAs
 				LocalDateTime:    item.LocalDateTime,
 				DateTimeOriginal: item.ExifInfo.DateTimeOriginal,
 				TimeZone:         item.ExifInfo.TimeZone,
+				Description:      item.ExifInfo.Description,
 				Checksum:         item.Checksum,
 				OwnerID:          item.OwnerID,
 			})
@@ -911,6 +972,7 @@ func (c *Client) searchAssetsFiltered(ctx context.Context, ownerID string) (*Ass
 				continue
 			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
+			index.AddChecksum(asset.Checksum, asset.Id)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
 			index.Meta[asset.Id] = AssetMeta{
 				Type:             asset.Type,
@@ -982,6 +1044,7 @@ func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId, ownerID strin
 				continue
 			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
+			index.AddChecksum(asset.Checksum, asset.Id)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
 			index.Meta[asset.Id] = AssetMeta{
 				Type:             asset.Type,

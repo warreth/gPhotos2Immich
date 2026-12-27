@@ -82,9 +82,9 @@ func (s *Server) handleLive(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-updates:
 			// Coalesce bursts: one item per file should not become one HTTP
-			// write per item.
+			// write per item, while keeping progress bars snappy.
 			select {
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(100 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}

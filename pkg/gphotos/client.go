@@ -41,6 +41,7 @@ type UploadResult struct {
 	Skipped     bool
 	SkipCode    string
 	SkipReason  string
+	Warning     string
 	Error       string
 }
 
@@ -195,6 +196,11 @@ type uploadSummary struct {
 		SkipReason  string   `json:"skipReason"`
 		Error       string   `json:"error"`
 	} `json:"results"`
+	Warnings []struct {
+		Paths   []string `json:"paths"`
+		Code    string   `json:"code"`
+		Message string   `json:"message"`
+	} `json:"warnings"`
 	Album *struct {
 		Name       string   `json:"name"`
 		ItemsAdded int      `json:"itemsAdded"`
@@ -241,7 +247,11 @@ func (c *CLIClient) Upload(ctx context.Context, req UploadRequest) ([]UploadResu
 		args = append(args, "--saver")
 	}
 	if req.PairLivePhotos {
-		args = append(args, "--pair-live-photos")
+		args = append(args,
+			"--pair-live-photos",
+			"--ignore-apple-metadata",
+			"--update-existing-photos-to-live",
+		)
 	}
 
 	stdout, stderr, runErr := c.run(ctx, "", args...)
@@ -253,8 +263,38 @@ func (c *CLIClient) Upload(ctx context.Context, req UploadRequest) ([]UploadResu
 		return nil, parseErr
 	}
 
+	warningsByPath := make(map[string][]string)
+	for _, w := range summary.Warnings {
+		msg := strings.TrimSpace(w.Message)
+		if w.Code != "" && msg != "" {
+			msg = w.Code + ": " + msg
+		} else if msg == "" {
+			msg = w.Code
+		}
+		if msg == "" {
+			continue
+		}
+		for _, p := range w.Paths {
+			warningsByPath[p] = append(warningsByPath[p], msg)
+		}
+	}
+
 	results := make([]UploadResult, 0, len(summary.Results))
 	for _, item := range summary.Results {
+		var matchedWarnings []string
+		seenWarn := make(map[string]bool)
+		addWarnings := func(p string) {
+			for _, msg := range warningsByPath[p] {
+				if !seenWarn[msg] {
+					seenWarn[msg] = true
+					matchedWarnings = append(matchedWarnings, msg)
+				}
+			}
+		}
+		addWarnings(item.Path)
+		for _, p := range item.Paths {
+			addWarnings(p)
+		}
 		results = append(results, UploadResult{
 			Path:        item.Path,
 			Paths:       item.Paths,
@@ -263,6 +303,7 @@ func (c *CLIClient) Upload(ctx context.Context, req UploadRequest) ([]UploadResu
 			Skipped:     item.Skipped,
 			SkipCode:    item.SkipCode,
 			SkipReason:  item.SkipReason,
+			Warning:     strings.Join(matchedWarnings, "; "),
 			Error:       item.Error,
 		})
 	}

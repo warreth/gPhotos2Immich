@@ -119,14 +119,15 @@ type Service struct {
 	webFactory       WebClientFactory
 	onUploadComplete func(ctx context.Context, albumURL string, summary upload.Summary, err error)
 
-	mu          sync.Mutex
-	status      AccountStatus
-	webStatus   WebStatus
-	webStatusAt time.Time
-	webAlbums   []gphotosweb.Album
-	webAlbumsAt time.Time
-	running     map[string]bool
-	logger      *slog.Logger
+	mu             sync.Mutex
+	status         AccountStatus
+	webStatus      WebStatus
+	webStatusAt    time.Time
+	webAlbums      []gphotosweb.Album
+	webAlbumsAt    time.Time
+	resolvedAlbums map[string]cachedAlbumInfo
+	running        map[string]bool
+	logger         *slog.Logger
 	// reuploadWarnOnce keeps a missing browser session from producing the same
 	// warning on every scheduled run.
 	reuploadWarnOnce sync.Once
@@ -396,6 +397,13 @@ func findWebAlbum(albums []gphotosweb.Album, key string) (gphotosweb.Album, bool
 	return gphotosweb.Album{}, false
 }
 
+type cachedAlbumInfo struct {
+	info AlbumInfo
+	at   time.Time
+}
+
+const resolvedAlbumTTL = 10 * time.Minute
+
 // ResolveAlbum resolves a share URL to the album media key.
 func (s *Service) ResolveAlbum(ctx context.Context, shareURL string) (AlbumInfo, error) {
 	if s.Resolver == nil {
@@ -405,6 +413,12 @@ func (s *Service) ResolveAlbum(ctx context.Context, shareURL string) (AlbumInfo,
 	if shareURL == "" {
 		return AlbumInfo{}, fmt.Errorf("album URL is required")
 	}
+	s.mu.Lock()
+	if cached, ok := s.resolvedAlbums[shareURL]; ok && time.Since(cached.at) < resolvedAlbumTTL {
+		s.mu.Unlock()
+		return cached.info, nil
+	}
+	s.mu.Unlock()
 	info, err := s.Resolver.Resolve(ctx, shareURL)
 	if err != nil {
 		return AlbumInfo{}, err
@@ -412,6 +426,12 @@ func (s *Service) ResolveAlbum(ctx context.Context, shareURL string) (AlbumInfo,
 	if info.MediaKey == "" {
 		return AlbumInfo{}, fmt.Errorf("could not find the album key for this share link")
 	}
+	s.mu.Lock()
+	if s.resolvedAlbums == nil {
+		s.resolvedAlbums = make(map[string]cachedAlbumInfo)
+	}
+	s.resolvedAlbums[shareURL] = cachedAlbumInfo{info: info, at: time.Now()}
+	s.mu.Unlock()
 	return info, nil
 }
 

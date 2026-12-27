@@ -89,6 +89,9 @@ func (s *SyncState) Get(baseName string) (string, bool) {
 func (s *SyncState) Set(baseName, assetId string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, ok := s.assets[baseName]; ok && existing == assetId {
+		return
+	}
 	s.assets[baseName] = assetId
 	s.dirty = true
 }

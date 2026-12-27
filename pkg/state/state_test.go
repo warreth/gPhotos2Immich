@@ -56,3 +56,29 @@ func TestConcurrentSavesIncludeAllEntries(t *testing.T) {
 		t.Fatalf("saved %d entries, want 12", saved.Count())
 	}
 }
+
+func TestSetUnchangedDoesNotMarkDirty(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "sync-state.json")
+	s := New(filename)
+	s.Set("gp_1", "asset-1")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filename); err != nil {
+		t.Fatal(err)
+	}
+	s.Set("gp_1", "asset-1")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filename); !os.IsNotExist(err) {
+		t.Fatalf("expected no rewrite when value is unchanged, stat err = %v", err)
+	}
+	s.Set("gp_1", "asset-2")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filename); err != nil {
+		t.Fatalf("expected rewrite when value changed, stat err = %v", err)
+	}
+}

@@ -392,3 +392,94 @@ func TestParsePhotoItemsPreservesTimezoneOffset(t *testing.T) {
 		})
 	}
 }
+
+func TestParsePhotoItemsDedupKeyAndLiveMeta(t *testing.T) {
+	raw := `[
+		["live1",["url1",3024,4032],1766840400000,"Q1vkRe74N3bKOqqanVPowdIGU9E",3600000,1766844000000,["c"],[[2]],2,{"146008172":[null,2994],"15":11784}],
+		["plain1",["url2",3024,4032],1766840400000,"abc123dedup",3600000,1766844000000,["c"],[[2]],2,{"15":11784}]
+	]`
+	photos := parsePhotoItems(parseRawItems(t, raw), nil)
+	if len(photos) != 2 {
+		t.Fatalf("expected 2 photos, got %d", len(photos))
+	}
+	if photos[0].DedupKey != "Q1vkRe74N3bKOqqanVPowdIGU9E" || !photos[0].IsLivePhoto || !photos[0].HasExtMeta || photos[0].IsVideo {
+		t.Fatalf("live photo = %+v", photos[0])
+	}
+	if photos[1].DedupKey != "abc123dedup" || photos[1].IsLivePhoto || !photos[1].HasExtMeta || photos[1].IsVideo {
+		t.Fatalf("plain photo = %+v", photos[1])
+	}
+}
+
+func TestDownloadItemMediaLivePhotoWithoutQuickTimeMarkersAndWideAtom(t *testing.T) {
+	jpg := fakeJPEG()
+	// QuickTime .mov that starts with a "wide" atom and has NO com.apple.quicktime.* tags.
+	wideMOV := []byte{0x00, 0x00, 0x00, 0x08, 'w', 'i', 'd', 'e', 0x00, 0x00, 0x10, 0x00, 'm', 'd', 'a', 't'}
+	wideMOV = append(wideMOV, bytes.Repeat([]byte{0xCC}, 2048)...)
+
+	if !isVideoMagicBytes(wideMOV) {
+		t.Fatal("expected QuickTime wide atom to be recognized as video magic")
+	}
+
+	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live=d":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write(jpg)
+		case "/live=dv":
+			w.Header().Set("Content-Type", "video/quicktime")
+			w.Write(wideMOV)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	media, err := DownloadItemMedia(context.Background(), client, Photo{
+		URL:         "/live",
+		IsLivePhoto: true,
+		HasExtMeta:  true,
+	})
+	if err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	defer media.Close()
+	if media.Kind != "live" || media.Video == nil {
+		t.Fatalf("expected live photo with sidecar, got kind=%q video=%v", media.Kind, media.Video)
+	}
+	if got, _ := payloadToBytes(media.Primary); !bytes.Equal(got, jpg) {
+		t.Fatal("expected JPEG still as primary asset")
+	}
+	if got, _ := payloadToBytes(media.Video); !bytes.Equal(got, wideMOV) {
+		t.Fatal("expected QuickTime wide-atom clip as sidecar")
+	}
+}
+
+func TestDownloadItemMediaPlainPhotoWithExtMetaSkipsDVProbe(t *testing.T) {
+	dvHits := 0
+	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/plain=d":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write(fakeJPEG())
+		case "/plain=dv":
+			dvHits++
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	media, err := DownloadItemMedia(context.Background(), client, Photo{
+		URL:        "/plain",
+		HasExtMeta: true,
+	})
+	if err != nil {
+		t.Fatalf("download failed: %v", err)
+	}
+	defer media.Close()
+	if dvHits != 0 {
+		t.Fatalf("plain photo with ext metadata should not probe =dv, got %d hits", dvHits)
+	}
+	if media.Kind != "image" {
+		t.Fatalf("expected image, got %q", media.Kind)
+	}
+}

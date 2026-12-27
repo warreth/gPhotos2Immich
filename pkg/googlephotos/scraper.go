@@ -3,6 +3,7 @@ package googlephotos
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -40,18 +41,22 @@ var (
 )
 
 type Album struct {
-	ID       string
-	Title    string
-	Photos   []Photo
-	MediaKey string // album media key used by the Google Photos API
+	ID        string
+	Title     string
+	Photos    []Photo
+	ItemCount int    // total items found (set by both ScrapeAlbum and ResolveAlbumInfo)
+	MediaKey  string // album media key used by the Google Photos API
 }
 
 type Photo struct {
 	ID          string
 	URL         string
+	DedupKey    string // Google Photos SHA-1 dedup key (itemArr[3]), raw URL-safe base64
 	Width       int
 	Height      int
 	IsVideo     bool
+	IsLivePhoto bool
+	HasExtMeta  bool // true when the scraped item contained an extension metadata map
 	TakenAt     time.Time
 	HasTimezone bool
 	// Description is reserved for a per-item caption. Google's shared-album
@@ -63,6 +68,12 @@ type Photo struct {
 // ScrapeAlbum parses a Google Photos shared album URL and returns the Album structure.
 // Handles pagination automatically for albums with more than ~300 items.
 func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, error) {
+	return ScrapeAlbumWithProgress(ctx, client, albumURL, nil)
+}
+
+// ScrapeAlbumWithProgress parses a Google Photos shared album URL and reports
+// pagination progress via onProgress(page, totalItemsSoFar).
+func ScrapeAlbumWithProgress(ctx context.Context, client *Client, albumURL string, onProgress func(page, items int)) (*Album, error) {
 	resp, err := client.Get(ctx, albumURL)
 	if err != nil {
 		return nil, err
@@ -174,6 +185,9 @@ func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, 
 			return nil, fmt.Errorf("incomplete Google album: pagination has no album media key")
 		}
 		client.logger.Info("Album has continuation token, fetching remaining items", "count", len(photos))
+		if onProgress != nil {
+			onProgress(1, len(photos))
+		}
 		const maxPages = 500
 		for page := 0; page < maxPages && continueToken != ""; page++ {
 			client.logger.Debug("Fetching album page", "page", page+2, "total_items", len(photos))
@@ -186,6 +200,9 @@ func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, 
 			}
 			photos = append(photos, nextPhotos...)
 			continueToken = nextToken
+			if onProgress != nil {
+				onProgress(page+2, len(photos))
+			}
 		}
 		if continueToken != "" {
 			return nil, fmt.Errorf("incomplete Google album: pagination limit reached")
@@ -196,10 +213,80 @@ func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, 
 	photos = deduplicatePhotos(photos)
 
 	return &Album{
-		ID:       finalURL,
-		Title:    title,
-		Photos:   photos,
-		MediaKey: albumMediaKey,
+		ID:        finalURL,
+		Title:     title,
+		Photos:    photos,
+		ItemCount: len(photos),
+		MediaKey:  albumMediaKey,
+	}, nil
+}
+
+// ResolveAlbumInfo fetches only the first page of a shared Google Photos album
+// to extract its final URL, title, media key, and initial item count without
+// paginating through remaining items.
+func ResolveAlbumInfo(ctx context.Context, client *Client, albumURL string) (*Album, error) {
+	resp, err := client.Get(ctx, albumURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("failed to fetch album: %d", resp.StatusCode)
+	}
+
+	finalURL := albumURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+
+	bodyBytes, err := readBounded(resp.Body, maxPageBytes, fmt.Errorf("Google album page exceeds the %d MiB limit", maxPageBytes>>20))
+	if err != nil {
+		return nil, err
+	}
+	htmlContent := string(bodyBytes)
+
+	title := "Google Photos Album"
+	titleMatch := titleRe.FindStringSubmatch(htmlContent)
+	if len(titleMatch) > 1 {
+		title = titleMatch[1]
+	}
+	title = html.UnescapeString(title)
+	title = dateSuffixRe.ReplaceAllString(title, "")
+	title = strings.TrimSpace(title)
+	title = strings.TrimSuffix(title, " 📸")
+
+	data, err := extractAlbumData(htmlContent)
+	if err != nil {
+		return nil, err
+	}
+
+	var list []interface{}
+	if len(data) > 1 {
+		if l, ok := data[1].([]interface{}); ok {
+			list = l
+		}
+	}
+	if list == nil && len(data) > 0 {
+		if l, ok := data[0].([]interface{}); ok {
+			list = l
+		}
+	}
+
+	_, albumMediaKey := extractAlbumPath(finalURL)
+	if albumMediaKey == "" && len(data) > 3 {
+		if meta, ok := data[3].([]interface{}); ok && len(meta) > 0 {
+			if key, ok := meta[0].(string); ok {
+				albumMediaKey = key
+			}
+		}
+	}
+
+	return &Album{
+		ID:        finalURL,
+		Title:     title,
+		ItemCount: len(list),
+		MediaKey:  albumMediaKey,
 	}, nil
 }
 
@@ -445,6 +532,13 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 		}
 
 		timestamp, hasTZ := extractTimestampWithZone(itemArr)
+		dedupKey := ""
+		if len(itemArr) > 3 {
+			if dk, ok := itemArr[3].(string); ok {
+				dedupKey = strings.TrimSpace(dk)
+			}
+		}
+		isVideo, isLivePhoto, hasExt := itemExtFlags(itemArr)
 
 		photographer := contributors[itemContributorID(itemArr)]
 		if photographer == "" && len(contributors) == 1 {
@@ -458,9 +552,12 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 			photos = append(photos, Photo{
 				ID:           id,
 				URL:          photoURL,
+				DedupKey:     dedupKey,
 				Width:        w,
 				Height:       h,
-				IsVideo:      itemIsVideo(itemArr),
+				IsVideo:      isVideo,
+				IsLivePhoto:  isLivePhoto && !isVideo,
+				HasExtMeta:   hasExt,
 				TakenAt:      timestamp,
 				HasTimezone:  hasTZ,
 				Photographer: photographer,
@@ -469,6 +566,33 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 	}
 
 	return photos
+}
+
+// itemExtFlags inspects an item's extension metadata map(s) and reports
+// whether it is a video, a Live/Motion Photo (key "146008172"), and whether
+// any extension metadata map was present at all.
+func itemExtFlags(itemArr []interface{}) (isVideo, isLive, hasExt bool) {
+	for _, part := range itemArr {
+		meta, ok := part.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		hasExt = true
+		if _, ok := meta["146008172"]; ok {
+			isLive = true
+		}
+		for _, v := range meta {
+			entry, ok := v.([]interface{})
+			if !ok || len(entry) < 6 {
+				continue
+			}
+			mediaType, ok := entry[5].(float64)
+			if ok && mediaType == 4 {
+				isVideo = true
+			}
+		}
+	}
+	return isVideo, isLive, hasExt
 }
 
 // itemIsVideo reports whether a scraped album item is a video, based on the
@@ -481,23 +605,8 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 // opaque, so every metadata object is scanned for the video shape instead of
 // relying on the key alone.
 func itemIsVideo(itemArr []interface{}) bool {
-	for _, part := range itemArr {
-		meta, ok := part.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		for _, v := range meta {
-			entry, ok := v.([]interface{})
-			if !ok || len(entry) < 6 {
-				continue
-			}
-			mediaType, ok := entry[5].(float64)
-			if ok && mediaType == 4 {
-				return true
-			}
-		}
-	}
-	return false
+	isVideo, _, _ := itemExtFlags(itemArr)
+	return isVideo
 }
 
 // wizTokens holds Google session tokens needed for pagination requests
@@ -880,9 +989,19 @@ func isVideoMagicBytes(data []byte) bool {
 	if len(data) < 12 {
 		return false
 	}
-	// MP4/MOV: ftyp box at offset 4
-	if string(data[4:8]) == "ftyp" {
+	// MP4/MOV: ftyp box or QuickTime top-level atom at offset 4.
+	// Some iPhone Live Photo .mov streams omit ftyp and begin directly with a
+	// wide/mdat/moov/free/skip/pnot atom.
+	boxSize := binary.BigEndian.Uint32(data[0:4])
+	boxType := string(data[4:8])
+	if boxType == "ftyp" {
 		return true
+	}
+	if boxSize == 1 || boxSize >= 8 {
+		switch boxType {
+		case "wide", "mdat", "moov", "free", "skip", "pnot":
+			return true
+		}
 	}
 	// WebM/Matroska: EBML header
 	if data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
@@ -1032,9 +1151,101 @@ func downloadVideoItem(ctx context.Context, client *Client, p Photo) (ItemMedia,
 	return ItemMedia{}, fmt.Errorf("item is a video per album metadata but neither =dv nor =d returned video bytes")
 }
 
+// downloadPrimaryImagePayload fetches =d without probing =dv. If =d turns
+// out to be a video stream, it returns isVideo=true after preferring =dv.
+func downloadPrimaryImagePayload(ctx context.Context, client *Client, baseUrl string) (*MediaPayload, string, bool, error) {
+	resp, err := client.Get(ctx, baseUrl+"=d")
+	if err != nil {
+		return nil, "", false, fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != 200 {
+		return nil, "", false, fmt.Errorf("download returned status %d", resp.StatusCode)
+	}
+
+	ct := resp.Header.Get("Content-Type")
+	if strings.HasPrefix(strings.ToLower(ct), "video/") {
+		resp2, err := client.Get(ctx, baseUrl+"=dv")
+		if err != nil {
+			return nil, "", false, fmt.Errorf("video re-download failed: %w", err)
+		}
+		defer resp2.Body.Close()
+		if resp2.StatusCode == 200 {
+			videoCt := resp2.Header.Get("Content-Type")
+			videoPayload, err := client.readPayload(resp2)
+			if err != nil {
+				return nil, "", false, fmt.Errorf("failed to read video response body: %w", err)
+			}
+			return videoPayload, extensionFromContentType(videoCt), true, nil
+		}
+	}
+
+	primary, err := client.readPayload(resp)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if isVideoBytes(primary.Header()) {
+		resp2, err := client.Get(ctx, baseUrl+"=dv")
+		if err != nil {
+			_ = primary.Close()
+			return nil, "", false, fmt.Errorf("video re-download failed: %w", err)
+		}
+		defer resp2.Body.Close()
+		if resp2.StatusCode == 200 {
+			videoCt := resp2.Header.Get("Content-Type")
+			videoPayload, err := client.readPayload(resp2)
+			if err != nil {
+				_ = primary.Close()
+				return nil, "", false, fmt.Errorf("failed to read video response body: %w", err)
+			}
+			_ = primary.Close()
+			return videoPayload, extensionFromContentType(videoCt), true, nil
+		}
+	}
+
+	isVideoFinal := strings.HasPrefix(strings.ToLower(ct), "video/") || isVideoBytes(primary.Header())
+	return primary, extensionFromContentType(ct), isVideoFinal, nil
+}
+
 // downloadImageItem fetches a photo item and detects sidecar live photo
 // video without downloading =dv twice.
 func downloadImageItem(ctx context.Context, client *Client, p Photo) (ItemMedia, error) {
+	if p.IsLivePhoto {
+		primary, ext, isVideo, err := downloadPrimaryImagePayload(ctx, client, p.URL)
+		if err != nil {
+			return ItemMedia{}, err
+		}
+		if isVideo {
+			return ItemMedia{Kind: "video", Primary: primary, Ext: ext}, nil
+		}
+		// Embedded Android motion photos carry their MP4 inside the JPEG;
+		// leave them as "image" so ExtractMotionPhoto splits them (and falls
+		// back to =dv if the XMP marker has no embedded payload).
+		if data, inMem := primary.Bytes(); inMem && hasMotionPhotoXMP(data) {
+			return ItemMedia{Kind: "image", Primary: primary, Ext: ext}, nil
+		}
+		// Trust Google Photos' Live Photo metadata (146008172): keep the still
+		// photo and attach =dv even when Google stripped QuickTime markers.
+		sidecar, sidecarExt, err := DownloadMotionVideoSidecarPayload(ctx, client, p.URL)
+		if err != nil {
+			return ItemMedia{Kind: "image", Primary: primary, Ext: ext}, nil
+		}
+		return ItemMedia{Kind: "live", Primary: primary, Ext: ext, Video: sidecar, VideoExt: sidecarExt}, nil
+	}
+
+	if p.HasExtMeta {
+		primary, ext, isVideo, err := downloadPrimaryImagePayload(ctx, client, p.URL)
+		if err != nil {
+			return ItemMedia{}, err
+		}
+		if isVideo {
+			return ItemMedia{Kind: "video", Primary: primary, Ext: ext}, nil
+		}
+		return ItemMedia{Kind: "image", Primary: primary, Ext: ext}, nil
+	}
+
 	primary, ext, isVideo, isLive, sidecar, sidecarExt, err := downloadMediaPayload(ctx, client, p.URL)
 	if err != nil {
 		return ItemMedia{}, err
