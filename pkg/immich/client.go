@@ -48,10 +48,22 @@ type AlbumAsset struct {
 	Type             string    `json:"type"`
 	LivePhotoVideoID string    `json:"livePhotoVideoId"`
 	FileCreatedAt    time.Time `json:"fileCreatedAt"`
+	LocalDateTime    string    `json:"localDateTime"`
+	DateTimeOriginal string    `json:"dateTimeOriginal"`
+	TimeZone         string    `json:"timeZone"`
 	Checksum         string    `json:"checksum"`
 	// OwnerID is the Immich user that owns the asset. It decides which Google
 	// account an asset is uploaded with.
 	OwnerID string `json:"ownerId"`
+}
+
+// AssetMeta holds the date and timezone fields Immich extracted for an asset.
+type AssetMeta struct {
+	Type             string
+	FileCreatedAt    time.Time
+	LocalDateTime    string
+	DateTimeOriginal string
+	TimeZone         string
 }
 
 // User is one Immich user.
@@ -78,12 +90,13 @@ func (e *HTTPError) Error() string {
 // built from album details or from a metadata search and is used for dedup and
 // for checking whether persistent state entries still exist in Immich.
 type AssetIndex struct {
-	Images       map[string]string // normalized Google item name -> image asset ID
-	Videos       map[string]string // normalized Google item name -> video asset ID
-	VideoFiles   map[string]string // full video filename -> video asset ID
-	IDs          map[string]bool   // every asset ID in the index
-	Types        map[string]string // asset ID -> IMAGE or VIDEO
-	Descriptions map[string]string // asset ID -> current description (optional)
+	Images       map[string]string    // normalized Google item name -> image asset ID
+	Videos       map[string]string    // normalized Google item name -> video asset ID
+	VideoFiles   map[string]string    // full video filename -> video asset ID
+	IDs          map[string]bool      // every asset ID in the index
+	Types        map[string]string    // asset ID -> IMAGE or VIDEO
+	Descriptions map[string]string    // asset ID -> current description (optional)
+	Meta         map[string]AssetMeta // asset ID -> extracted date/timezone metadata
 	Count        int
 }
 
@@ -96,6 +109,7 @@ func NewAssetIndex() *AssetIndex {
 		IDs:          make(map[string]bool),
 		Types:        make(map[string]string),
 		Descriptions: make(map[string]string),
+		Meta:         make(map[string]AssetMeta),
 	}
 }
 
@@ -448,6 +462,9 @@ func (c *Client) ListAlbumAssets(ctx context.Context, albumId string) ([]AlbumAs
 				Type:             item.Type,
 				LivePhotoVideoID: item.LivePhotoVideoID,
 				FileCreatedAt:    item.FileCreatedAt,
+				LocalDateTime:    item.LocalDateTime,
+				DateTimeOriginal: item.ExifInfo.DateTimeOriginal,
+				TimeZone:         item.ExifInfo.TimeZone,
 				Checksum:         item.Checksum,
 				OwnerID:          item.OwnerID,
 			})
@@ -806,10 +823,13 @@ type assetSearchItem struct {
 	Type             string    `json:"type"`
 	LivePhotoVideoID string    `json:"livePhotoVideoId"`
 	FileCreatedAt    time.Time `json:"fileCreatedAt"`
+	LocalDateTime    string    `json:"localDateTime"`
 	Checksum         string    `json:"checksum"`
 	OwnerID          string    `json:"ownerId"`
 	ExifInfo         struct {
-		Description string `json:"description"`
+		Description      string `json:"description"`
+		DateTimeOriginal string `json:"dateTimeOriginal"`
+		TimeZone         string `json:"timeZone"`
 	} `json:"exifInfo"`
 }
 
@@ -892,6 +912,13 @@ func (c *Client) searchAssetsFiltered(ctx context.Context, ownerID string) (*Ass
 			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
+			index.Meta[asset.Id] = AssetMeta{
+				Type:             asset.Type,
+				FileCreatedAt:    asset.FileCreatedAt,
+				LocalDateTime:    asset.LocalDateTime,
+				DateTimeOriginal: asset.ExifInfo.DateTimeOriginal,
+				TimeZone:         asset.ExifInfo.TimeZone,
+			}
 		}
 
 		if resp.Assets.NextCursor != nil && *resp.Assets.NextCursor != "" {
@@ -956,6 +983,13 @@ func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId, ownerID strin
 			}
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, asset.DeviceAssetId)
 			index.Descriptions[asset.Id] = asset.ExifInfo.Description
+			index.Meta[asset.Id] = AssetMeta{
+				Type:             asset.Type,
+				FileCreatedAt:    asset.FileCreatedAt,
+				LocalDateTime:    asset.LocalDateTime,
+				DateTimeOriginal: asset.ExifInfo.DateTimeOriginal,
+				TimeZone:         asset.ExifInfo.TimeZone,
+			}
 		}
 
 		nextPageEmpty := resp.Assets.NextPage == nil
@@ -971,7 +1005,7 @@ func (c *Client) searchAssetsLegacy(ctx context.Context, deviceId, ownerID strin
 	return index, nil
 }
 
-// Asset is the subset of an Immich asset needed for description updates.
+// Asset is the subset of an Immich asset needed for metadata updates.
 type Asset struct {
 	IsTrashed        bool      `json:"isTrashed"`
 	Id               string    `json:"id"`
@@ -980,11 +1014,70 @@ type Asset struct {
 	HasMetadata      bool      `json:"hasMetadata"`
 	LivePhotoVideoID string    `json:"livePhotoVideoId"`
 	FileCreatedAt    time.Time `json:"fileCreatedAt"`
+	LocalDateTime    string    `json:"localDateTime"`
 	Checksum         string    `json:"checksum"`
 	OwnerID          string    `json:"ownerId"`
 	ExifInfo         struct {
-		Description string `json:"description"`
+		Description      string `json:"description"`
+		DateTimeOriginal string `json:"dateTimeOriginal"`
+		TimeZone         string `json:"timeZone"`
 	} `json:"exifInfo"`
+}
+
+// AssetMetadataUpdate contains optional fields for PUT /assets/{id}.
+type AssetMetadataUpdate struct {
+	Description      string
+	DateTimeOriginal string
+}
+
+// FormatDateTimeOriginal formats a timestamp with an explicit numeric UTC
+// offset (including +00:00) for Immich's dateTimeOriginal field.
+func FormatDateTimeOriginal(t time.Time) string {
+	return t.Format("2006-01-02T15:04:05-07:00")
+}
+
+// FormatTimeZone formats a UTC offset in seconds using the FixedOffsetZone
+// representation expected by Immich/Luxon (e.g. "UTC+0", "UTC+1", "UTC+5:30").
+func FormatTimeZone(offsetSeconds int) string {
+	if offsetSeconds == 0 {
+		return "UTC+0"
+	}
+	sign := "+"
+	if offsetSeconds < 0 {
+		sign = "-"
+		offsetSeconds = -offsetSeconds
+	}
+	hours := offsetSeconds / 3600
+	mins := (offsetSeconds % 3600) / 60
+	if mins == 0 {
+		return fmt.Sprintf("UTC%s%d", sign, hours)
+	}
+	return fmt.Sprintf("UTC%s%d:%02d", sign, hours, mins)
+}
+
+// IsUTCTimeZone reports whether a timezone string represents UTC or is empty.
+func IsUTCTimeZone(tz string) bool {
+	switch strings.ToUpper(strings.TrimSpace(tz)) {
+	case "", "UTC", "UTC+0", "UTC-0", "UTC+00:00", "UTC-00:00", "ETC/UTC", "ETC/GMT", "Z", "+00:00", "-00:00":
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseAssetTime parses an ISO-8601 timestamp string returned by Immich.
+func ParseAssetTime(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t
+	}
+	return time.Time{}
 }
 
 // GetAsset fetches a single asset.
@@ -1048,16 +1141,60 @@ func (c *Client) DownloadAssetToFile(ctx context.Context, assetID, path string) 
 	return nil
 }
 
-// UpdateAssetDescription replaces an asset's description. Immich v3 no longer
-// accepts description on upload, so this is called after metadata extraction.
-func (c *Client) UpdateAssetDescription(ctx context.Context, assetID, description string) error {
-	payload, err := json.Marshal(map[string]string{"description": description})
+// UpdateAssetMetadata updates an asset's description and/or original capture
+// date with timezone offset via PUT /assets/{id}. Empty fields are omitted.
+func (c *Client) UpdateAssetMetadata(ctx context.Context, assetID string, update AssetMetadataUpdate) error {
+	body := make(map[string]string, 2)
+	if update.Description != "" {
+		body["description"] = update.Description
+	}
+	if update.DateTimeOriginal != "" {
+		body["dateTimeOriginal"] = update.DateTimeOriginal
+	}
+	if len(body) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("failed to marshal description payload: %w", err)
+		return fmt.Errorf("failed to marshal metadata update payload: %w", err)
 	}
 	_, err = c.request(ctx, "PUT", fmt.Sprintf("assets/%s", assetID), payload, "")
 	if err != nil {
-		return fmt.Errorf("failed to update description for asset %s: %w", assetID, err)
+		return fmt.Errorf("failed to update metadata for asset %s: %w", assetID, err)
+	}
+	return nil
+}
+
+// UpdateAssetDescription replaces an asset's description. Immich v3 no longer
+// accepts description on upload, so this is called after metadata extraction.
+func (c *Client) UpdateAssetDescription(ctx context.Context, assetID, description string) error {
+	return c.UpdateAssetMetadata(ctx, assetID, AssetMetadataUpdate{Description: description})
+}
+
+// BulkUpdateTimeZone sets the capture timezone for up to 100 assets per
+// request via PUT /assets. Immich preserves the underlying UTC instant and
+// rewrites sidecars/localDateTime in the background.
+func (c *Client) BulkUpdateTimeZone(ctx context.Context, assetIDs []string, timeZone string) error {
+	timeZone = strings.TrimSpace(timeZone)
+	if len(assetIDs) == 0 || timeZone == "" {
+		return nil
+	}
+	const batchSize = 100
+	for i := 0; i < len(assetIDs); i += batchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := assetIDs[i:min(i+batchSize, len(assetIDs))]
+		payload, err := json.Marshal(map[string]any{
+			"ids":      chunk,
+			"timeZone": timeZone,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to marshal bulk timezone update payload: %w", err)
+		}
+		if _, err := c.request(ctx, "PUT", "assets", payload, ""); err != nil {
+			return fmt.Errorf("failed to bulk update timezone to %s: %w", timeZone, err)
+		}
 	}
 	return nil
 }

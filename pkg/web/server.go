@@ -97,6 +97,7 @@ type Server struct {
 	OnSyncTrigger  func()
 	SyncBack       *syncback.Service
 	PrivateImport  PrivateImportManager
+	TimezoneRepair TimezoneRepairManager
 }
 
 func NewServer(configPath string) *Server {
@@ -129,6 +130,10 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("/api/google/private/import", s.handlePrivateImport)
 	mux.HandleFunc("/api/google/private/status", s.handlePrivateStatus)
 	mux.HandleFunc("/api/google/private/cancel", s.handlePrivateCancel)
+	mux.HandleFunc("/api/timezone-repair", s.handleTimezoneRepairStatus)
+	mux.HandleFunc("/api/timezone-repair/apply", s.handleTimezoneRepairApply)
+	mux.HandleFunc("/api/timezone-repair/dismiss", s.handleTimezoneRepairDismiss)
+	mux.HandleFunc("/api/timezone-repair/cancel", s.handleTimezoneRepairCancel)
 	mux.HandleFunc("/api/notifications/test", s.handleNotificationTest)
 
 	return http.NewCrossOriginProtection().Handler(mux)
@@ -179,6 +184,19 @@ func (s *Server) privateImport() PrivateImportManager {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.PrivateImport
+}
+
+// SetTimezoneRepair replaces the timezone repair manager after a config reload.
+func (s *Server) SetTimezoneRepair(manager TimezoneRepairManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TimezoneRepair = manager
+}
+
+func (s *Server) timezoneRepair() TimezoneRepairManager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TimezoneRepair
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

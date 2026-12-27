@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 )
 
 // parseRawItems decodes a raw scraped item list for fixture tests.
@@ -298,5 +299,96 @@ func TestDownloadItemMediaVideoItemWithoutStream(t *testing.T) {
 	_, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item", IsVideo: true})
 	if err == nil {
 		t.Fatal("expected an error when a video item has no usable video stream")
+	}
+}
+
+func TestParsePhotoItemsPreservesTimezoneOffset(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantHasTZ  bool
+		wantOffset int
+		wantRFC    string
+	}{
+		{
+			name:       "UTC+1",
+			raw:        `[["id1",["url1",400,300],1766840400000,"x",3600000,1766844000000]]`,
+			wantHasTZ:  true,
+			wantOffset: 3600,
+			wantRFC:    "2025-12-27T14:00:00+01:00",
+		},
+		{
+			name:       "UTC+2",
+			raw:        `[["id2",["url2",400,300],1766840400000,"x",7200000,1766844000000]]`,
+			wantHasTZ:  true,
+			wantOffset: 7200,
+			wantRFC:    "2025-12-27T15:00:00+02:00",
+		},
+		{
+			name:       "UTC+5:30",
+			raw:        `[["id3",["url3",400,300],1766840400000,"x",19800000,1766844000000]]`,
+			wantHasTZ:  true,
+			wantOffset: 19800,
+			wantRFC:    "2025-12-27T18:30:00+05:30",
+		},
+		{
+			name:       "UTC-5",
+			raw:        `[["id4",["url4",400,300],1766840400000,"x",-18000000,1766844000000]]`,
+			wantHasTZ:  true,
+			wantOffset: -18000,
+			wantRFC:    "2025-12-27T08:00:00-05:00",
+		},
+		{
+			name:       "explicit UTC+0",
+			raw:        `[["id5",["url5",400,300],1766840400000,"x",0,1766844000000]]`,
+			wantHasTZ:  true,
+			wantOffset: 0,
+			wantRFC:    "2025-12-27T13:00:00Z",
+		},
+		{
+			name:      "null offset",
+			raw:       `[["id6",["url6",400,300],1766840400000,"x",null,1766844000000]]`,
+			wantHasTZ: false,
+		},
+		{
+			name:      "missing offset",
+			raw:       `[["id7",["url7",400,300],1766840400000,"x"]]`,
+			wantHasTZ: false,
+		},
+		{
+			name:      "out of range offset",
+			raw:       `[["id8",["url8",400,300],1766840400000,"x",99999999,1766844000000]]`,
+			wantHasTZ: false,
+		},
+		{
+			name:      "non-minute offset",
+			raw:       `[["id9",["url9",400,300],1766840400000,"x",3600500,1766844000000]]`,
+			wantHasTZ: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			photos := parsePhotoItems(parseRawItems(t, tt.raw), nil)
+			if len(photos) != 1 {
+				t.Fatalf("expected 1 photo, got %d", len(photos))
+			}
+			p := photos[0]
+			if p.HasTimezone != tt.wantHasTZ {
+				t.Fatalf("HasTimezone = %v, want %v", p.HasTimezone, tt.wantHasTZ)
+			}
+			if p.TakenAt.UnixMilli() != 1766840400000 {
+				t.Fatalf("UnixMilli = %d, want 1766840400000", p.TakenAt.UnixMilli())
+			}
+			if tt.wantHasTZ {
+				_, offset := p.TakenAt.Zone()
+				if offset != tt.wantOffset {
+					t.Fatalf("zone offset = %d, want %d", offset, tt.wantOffset)
+				}
+				if got := p.TakenAt.Format(time.RFC3339); got != tt.wantRFC {
+					t.Fatalf("RFC3339 = %q, want %q", got, tt.wantRFC)
+				}
+			}
+		})
 	}
 }

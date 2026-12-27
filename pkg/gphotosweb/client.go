@@ -56,6 +56,7 @@ type MediaItem struct {
 	Key         string    `json:"key"`
 	ThumbURL    string    `json:"thumbUrl,omitempty"`
 	TakenAt     time.Time `json:"takenAt"`
+	HasTimezone bool      `json:"hasTimezone,omitempty"`
 	IsVideo     bool      `json:"isVideo"`
 	IsLivePhoto bool      `json:"isLivePhoto"`
 }
@@ -66,6 +67,7 @@ type MediaInfo struct {
 	Filename    string    `json:"filename"`
 	Description string    `json:"description,omitempty"`
 	TakenAt     time.Time `json:"takenAt"`
+	HasTimezone bool      `json:"hasTimezone,omitempty"`
 	DownloadURL string    `json:"downloadUrl,omitempty"`
 	Size        int64     `json:"size,omitempty"`
 	Width       int       `json:"width,omitempty"`
@@ -364,6 +366,28 @@ func rawInt64(fields []json.RawMessage, idx int) int64 {
 	return value
 }
 
+func rawTimezoneOffset(fields []json.RawMessage, idx int) (int, bool) {
+	if idx < 0 || idx >= len(fields) {
+		return 0, false
+	}
+	raw := bytes.TrimSpace(fields[idx])
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0, false
+	}
+	var ms int64
+	if err := json.Unmarshal(raw, &ms); err != nil {
+		return 0, false
+	}
+	const (
+		minOffsetMs = -12 * 3600 * 1000
+		maxOffsetMs = 14 * 3600 * 1000
+	)
+	if ms < minOffsetMs || ms > maxOffsetMs || ms%60000 != 0 {
+		return 0, false
+	}
+	return int(ms / 1000), true
+}
+
 // AlbumMediaKeys returns every media key currently in an album. It follows
 // the album page token so large albums are covered too. The set is used by the
 // optional re-upload check to see whether a previously uploaded item is still
@@ -476,7 +500,12 @@ func parseMediaItem(raw json.RawMessage) (MediaItem, bool) {
 		}
 	}
 	if ms := rawInt64(fields, 2); ms > 0 {
-		item.TakenAt = time.UnixMilli(ms).UTC()
+		if offsetSec, hasTZ := rawTimezoneOffset(fields, 4); hasTZ {
+			item.TakenAt = time.UnixMilli(ms).In(time.FixedZone("", offsetSec))
+			item.HasTimezone = true
+		} else {
+			item.TakenAt = time.UnixMilli(ms).UTC()
+		}
 	}
 	for i := len(fields) - 1; i >= 0; i-- {
 		var ext map[string]json.RawMessage
@@ -520,7 +549,12 @@ func (c *Client) GetMediaInfo(ctx context.Context, mediaKey string) (MediaInfo, 
 			info.Filename = rawString(record, 2)
 			info.Description = rawString(record, 1)
 			if ms := rawInt64(record, 3); ms > 0 {
-				info.TakenAt = time.UnixMilli(ms).UTC()
+				if offsetSec, hasTZ := rawTimezoneOffset(record, 4); hasTZ {
+					info.TakenAt = time.UnixMilli(ms).In(time.FixedZone("", offsetSec))
+					info.HasTimezone = true
+				} else {
+					info.TakenAt = time.UnixMilli(ms).UTC()
+				}
 			}
 			info.Size = rawInt64(record, 5)
 			info.Width = rawInt(record, 6)

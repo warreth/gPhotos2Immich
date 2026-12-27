@@ -30,6 +30,11 @@ type ImmichTarget interface {
 	UploadAssetFromFile(ctx context.Context, path, filename string, createdAt time.Time, description string) (string, bool, error)
 }
 
+type metadataTarget interface {
+	GetAsset(ctx context.Context, assetID string) (*immich.Asset, error)
+	UpdateAssetMetadata(ctx context.Context, assetID string, update immich.AssetMetadataUpdate) error
+}
+
 // State is the persistent dedup store shared with the import direction.
 type State interface {
 	Get(baseName string) (string, bool)
@@ -146,11 +151,14 @@ func (s *Service) Import(ctx context.Context, req Request, progress func(Summary
 			filename = item.Key + ".mp4"
 		}
 		createdAt := info.TakenAt
+		hasTimezone := info.HasTimezone
 		if createdAt.IsZero() {
 			createdAt = item.TakenAt
+			hasTimezone = item.HasTimezone
 		}
 		if createdAt.IsZero() {
 			createdAt = time.Now()
+			hasTimezone = false
 		}
 		description := info.Description
 		if description == "" {
@@ -161,7 +169,7 @@ func (s *Service) Import(ctx context.Context, req Request, progress func(Summary
 			description = "Imported from Google Photos album: " + title
 		}
 
-		assetID, _, err := s.Immich.UploadAssetFromFile(ctx, downloadPath, filename, createdAt, description)
+		assetID, isDup, err := s.Immich.UploadAssetFromFile(ctx, downloadPath, filename, createdAt, description)
 		if err != nil {
 			logger.Warn("Could not upload private Google Photos item to Immich", "media_key", item.Key, "error", err)
 			_ = os.Remove(downloadPath)
@@ -170,6 +178,11 @@ func (s *Service) Import(ctx context.Context, req Request, progress func(Summary
 				progress(summary)
 			}
 			continue
+		}
+		if !isDup && hasTimezone {
+			if mt, ok := s.Immich.(metadataTarget); ok {
+				applyPrivateTimezone(ctx, mt, assetID, createdAt, item.IsVideo, logger)
+			}
 		}
 		if err := s.Immich.AddAssetsToAlbum(ctx, albumID, []string{assetID}); err != nil {
 			logger.Warn("Could not add private import to Immich album", "media_key", item.Key, "error", err)
@@ -219,4 +232,40 @@ func sanitize(value string) string {
 		return "item"
 	}
 	return strings.NewReplacer("/", "_", "\\", "_", ":", "_", "..", "_").Replace(value)
+}
+
+func applyPrivateTimezone(ctx context.Context, target metadataTarget, assetID string, takenAt time.Time, isVideo bool, logger *slog.Logger) {
+	deadline := time.Now().Add(15 * time.Second)
+	var fetched *immich.Asset
+	for {
+		asset, err := target.GetAsset(ctx, assetID)
+		if err == nil {
+			fetched = asset
+			if asset.HasMetadata {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if fetched == nil {
+		return
+	}
+	tz := strings.TrimSpace(fetched.ExifInfo.TimeZone)
+	_, offsetSec := takenAt.Zone()
+	needsFix := tz == "" || ((isVideo || fetched.Type == "VIDEO") && offsetSec != 0 && immich.IsUTCTimeZone(tz))
+	if !needsFix {
+		return
+	}
+	if err := target.UpdateAssetMetadata(ctx, assetID, immich.AssetMetadataUpdate{
+		DateTimeOriginal: immich.FormatDateTimeOriginal(takenAt),
+	}); err != nil {
+		logger.Warn("Could not apply timezone to private import asset", "asset_id", assetID, "error", err)
+	}
 }

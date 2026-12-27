@@ -168,6 +168,7 @@ func main() {
 		if !disableWebUI {
 			webUI.SetSyncBack(application.SyncBack)
 			webUI.SetPrivateImport(application.PrivateImport)
+			webUI.SetTimezoneRepair(application.TimezoneRepair)
 		}
 
 		appCtx, cancelApp := context.WithCancel(rootCtx)
@@ -191,9 +192,11 @@ func main() {
 			log.Println("Reloading application...")
 			cancelApp()
 			application.PrivateImport.Close()
+			application.TimezoneRepair.Close()
 			<-appErrCh // Wait for current instance to shut down gracefully
 		case err := <-appErrCh:
 			application.PrivateImport.Close()
+			application.TimezoneRepair.Close()
 			if err != nil {
 				log.Printf("Sync error: %v\n", err)
 				if !disableWebUI {
@@ -220,6 +223,7 @@ func main() {
 		case <-rootCtx.Done():
 			cancelApp()
 			application.PrivateImport.Close()
+			application.TimezoneRepair.Close()
 			<-appErrCh
 			return
 		}

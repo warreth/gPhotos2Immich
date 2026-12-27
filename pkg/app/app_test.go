@@ -714,3 +714,126 @@ func TestImportMembershipUsesSelectedAccountAndReportsFailure(t *testing.T) {
 		t.Fatalf("membership failure lost dedup ID: %q, %t", id, ok)
 	}
 }
+
+func TestApplyDescriptionUpdateSetsTimezoneOnlyWhenMissing(t *testing.T) {
+	t.Run("missing timezone gets combined update", func(t *testing.T) {
+		var puts []map[string]string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && r.URL.Path == "/assets/a1" {
+				fmt.Fprint(w, `{"id":"a1","type":"IMAGE","hasMetadata":true,"exifInfo":{"description":"","timeZone":""}}`)
+				return
+			}
+			if r.Method == http.MethodPut && r.URL.Path == "/assets/a1" {
+				var body map[string]string
+				json.NewDecoder(r.Body).Decode(&body)
+				puts = append(puts, body)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		app := newTestApp(t, server.URL)
+		taken := time.Date(2025, 12, 27, 13, 0, 0, 0, time.UTC).In(time.FixedZone("", 3600))
+		app.applyDescriptionUpdate(context.Background(), descriptionUpdate{
+			client:          app.Client,
+			assetID:         "a1",
+			description:     "Source Album: Test (url)",
+			takenAt:         taken,
+			hasTimezone:     true,
+			waitForMetadata: true,
+			force:           true,
+		})
+
+		if len(puts) != 1 {
+			t.Fatalf("expected 1 PUT, got %d", len(puts))
+		}
+		if puts[0]["description"] != "Source Album: Test (url)" || puts[0]["dateTimeOriginal"] != "2025-12-27T14:00:00+01:00" {
+			t.Fatalf("PUT body = %#v", puts[0])
+		}
+	})
+
+	t.Run("existing image timezone is preserved", func(t *testing.T) {
+		var puts []map[string]string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && r.URL.Path == "/assets/a2" {
+				fmt.Fprint(w, `{"id":"a2","type":"IMAGE","hasMetadata":true,"exifInfo":{"description":"","timeZone":"Europe/Berlin"}}`)
+				return
+			}
+			if r.Method == http.MethodPut && r.URL.Path == "/assets/a2" {
+				var body map[string]string
+				json.NewDecoder(r.Body).Decode(&body)
+				puts = append(puts, body)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		app := newTestApp(t, server.URL)
+		taken := time.Date(2025, 12, 27, 13, 0, 0, 0, time.UTC).In(time.FixedZone("", 3600))
+		app.applyDescriptionUpdate(context.Background(), descriptionUpdate{
+			client:          app.Client,
+			assetID:         "a2",
+			description:     "Source Album: Test (url)",
+			takenAt:         taken,
+			hasTimezone:     true,
+			waitForMetadata: true,
+			force:           true,
+		})
+
+		if len(puts) != 1 {
+			t.Fatalf("expected 1 PUT, got %d", len(puts))
+		}
+		if _, hasDate := puts[0]["dateTimeOriginal"]; hasDate {
+			t.Fatalf("existing timezone must not be overwritten: %#v", puts[0])
+		}
+		if puts[0]["description"] != "Source Album: Test (url)" {
+			t.Fatalf("PUT body = %#v", puts[0])
+		}
+	})
+
+	t.Run("video UTC fallback gets Google offset", func(t *testing.T) {
+		var puts []map[string]string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && r.URL.Path == "/assets/v1" {
+				fmt.Fprint(w, `{"id":"v1","type":"VIDEO","hasMetadata":true,"exifInfo":{"description":"","timeZone":"UTC+0"}}`)
+				return
+			}
+			if r.Method == http.MethodPut && r.URL.Path == "/assets/v1" {
+				var body map[string]string
+				json.NewDecoder(r.Body).Decode(&body)
+				puts = append(puts, body)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer server.Close()
+
+		app := newTestApp(t, server.URL)
+		taken := time.Date(2025, 8, 21, 17, 27, 2, 0, time.UTC).In(time.FixedZone("", 7200))
+		app.applyDescriptionUpdate(context.Background(), descriptionUpdate{
+			client:          app.Client,
+			assetID:         "v1",
+			description:     "Source Album: Test (url)",
+			takenAt:         taken,
+			hasTimezone:     true,
+			isVideo:         true,
+			waitForMetadata: true,
+			force:           true,
+		})
+
+		if len(puts) != 1 {
+			t.Fatalf("expected 1 PUT, got %d", len(puts))
+		}
+		if puts[0]["dateTimeOriginal"] != "2025-08-21T19:27:02+02:00" {
+			t.Fatalf("PUT body = %#v", puts[0])
+		}
+	})
+}

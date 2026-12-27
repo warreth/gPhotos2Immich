@@ -47,12 +47,13 @@ type Album struct {
 }
 
 type Photo struct {
-	ID      string
-	URL     string
-	Width   int
-	Height  int
-	IsVideo bool
-	TakenAt time.Time
+	ID          string
+	URL         string
+	Width       int
+	Height      int
+	IsVideo     bool
+	TakenAt     time.Time
+	HasTimezone bool
 	// Description is reserved for a per-item caption. Google's shared-album
 	// page does not expose captions inline, so this is normally empty.
 	Description  string
@@ -443,7 +444,7 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 			}
 		}
 
-		timestamp := extractTimestamp(itemArr)
+		timestamp, hasTZ := extractTimestampWithZone(itemArr)
 
 		photographer := contributors[itemContributorID(itemArr)]
 		if photographer == "" && len(contributors) == 1 {
@@ -461,6 +462,7 @@ func parsePhotoItems(list []interface{}, contributors map[string]string) []Photo
 				Height:       h,
 				IsVideo:      itemIsVideo(itemArr),
 				TakenAt:      timestamp,
+				HasTimezone:  hasTZ,
 				Photographer: photographer,
 			})
 		}
@@ -695,13 +697,44 @@ func deduplicatePhotos(photos []Photo) []Photo {
 	return result
 }
 
+// extractTimezoneOffset reads the per-item capture timezone offset in
+// milliseconds from itemArr[4] and returns it in seconds.
+func extractTimezoneOffset(itemArr []interface{}) (int, bool) {
+	if len(itemArr) <= 4 {
+		return 0, false
+	}
+	ms, ok := extractInt(itemArr[4])
+	if !ok {
+		return 0, false
+	}
+	const (
+		minOffsetMs = -12 * 3600 * 1000
+		maxOffsetMs = 14 * 3600 * 1000
+	)
+	if ms < minOffsetMs || ms > maxOffsetMs || ms%60000 != 0 {
+		return 0, false
+	}
+	return int(ms / 1000), true
+}
+
 // extractTimestamp extracts the best available timestamp from a scraped item
 func extractTimestamp(itemArr []interface{}) time.Time {
+	t, _ := extractTimestampWithZone(itemArr)
+	return t
+}
+
+// extractTimestampWithZone extracts the best available timestamp from a
+// scraped item and attaches Google's capture timezone offset when present.
+func extractTimestampWithZone(itemArr []interface{}) (time.Time, bool) {
 	now := time.Now()
+	offsetSec, hasTZ := extractTimezoneOffset(itemArr)
 	var candidates []int64
 
 	// Collect all plausible timestamps from the item
 	for i := 2; i < len(itemArr); i++ {
+		if hasTZ && i == 4 {
+			continue
+		}
 		if metaArr, ok := itemArr[i].([]interface{}); ok && len(metaArr) > 0 {
 			if t, ok := extractInt(metaArr[0]); ok {
 				t = normalizeTimestamp(t)
@@ -719,7 +752,7 @@ func extractTimestamp(itemArr []interface{}) time.Time {
 	}
 
 	if len(candidates) == 0 {
-		return time.Time{}
+		return time.Time{}, false
 	}
 
 	// Prefer the oldest valid timestamp (most likely the "taken" date)
@@ -730,7 +763,11 @@ func extractTimestamp(itemArr []interface{}) time.Time {
 		}
 	}
 
-	return time.UnixMilli(best)
+	t := time.UnixMilli(best)
+	if hasTZ {
+		return t.In(time.FixedZone("", offsetSec)), true
+	}
+	return t, false
 }
 
 // hasMotionPhotoXMP checks if data contains any motion photo XMP markers

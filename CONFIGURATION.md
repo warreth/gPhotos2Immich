@@ -291,3 +291,7 @@ When the Web UI is enabled, the embedded server provides the following endpoints
 | `/api/google/private/import` | `POST` | Start importing one private album into Immich. |
 | `/api/google/private/status` | `GET` | Return the private import job status. |
 | `/api/google/private/cancel` | `POST` | Cancel the running private import. |
+| `/api/timezone-repair` | `GET` | Return detection and repair status for existing Immich assets missing a Google Photos capture timezone. |
+| `/api/timezone-repair/apply` | `POST` | Apply the opt-in timezone fix to detected existing Immich assets in the background. |
+| `/api/timezone-repair/dismiss` | `POST` | Dismiss the Overview timezone repair prompt and persist the choice. |
+| `/api/timezone-repair/cancel` | `POST` | Cancel a running timezone repair job. |

@@ -313,3 +313,42 @@ func TestImportUnavailableSourceCreatesNoDestination(t *testing.T) {
 		t.Fatalf("created destination %q without a source", target.createdName)
 	}
 }
+
+type fakeMetaImmich struct {
+	fakeImmich
+	asset   *immich.Asset
+	updates []immich.AssetMetadataUpdate
+}
+
+func (f *fakeMetaImmich) GetAsset(context.Context, string) (*immich.Asset, error) {
+	return f.asset, nil
+}
+
+func (f *fakeMetaImmich) UpdateAssetMetadata(_ context.Context, _ string, update immich.AssetMetadataUpdate) error {
+	f.updates = append(f.updates, update)
+	return nil
+}
+
+func TestImportAppliesTimezoneWhenMissing(t *testing.T) {
+	taken := time.Date(2025, 12, 27, 13, 0, 0, 0, time.UTC).In(time.FixedZone("", 3600))
+	items := []gphotosweb.MediaItem{{Key: "m1", TakenAt: taken, HasTimezone: true}}
+	infos := map[string]gphotosweb.MediaInfo{"m1": {Key: "m1", Filename: "one.jpg", TakenAt: taken, HasTimezone: true}}
+	downloads := map[string][]byte{"m1": []byte("one")}
+	target := &fakeMetaImmich{asset: &immich.Asset{Id: "asset-one.jpg", Type: "IMAGE", HasMetadata: true}}
+	service := &Service{
+		Web:         &fakeWeb{items: items, infos: infos, downloads: downloads},
+		Immich:      target,
+		State:       &fakeState{},
+		StagingRoot: t.TempDir(),
+	}
+	summary, err := service.Import(context.Background(), Request{AlbumKey: "a", AlbumTitle: "A", ImmichAlbumID: "t"}, nil)
+	if err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	if summary.Imported != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+	if len(target.updates) != 1 || target.updates[0].DateTimeOriginal != "2025-12-27T14:00:00+01:00" {
+		t.Fatalf("updates = %+v", target.updates)
+	}
+}

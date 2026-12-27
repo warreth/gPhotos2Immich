@@ -1588,6 +1588,34 @@
                             <button class="btn btn-ghost btn-sm" type="button" onclick="showGettingStarted()" style="margin-top:8px"><svg class="icon"><use href="#icon-check"/></svg>Setup guide</button>
                         </div>
 
+                        <div class="card" id="timezoneRepairCard" style="display:none">
+                            <div class="card-header">
+                                <div>
+                                    <h3 id="tzRepairTitle">Fix timezones on existing photos?</h3>
+                                    <p id="tzRepairSubtitle">Earlier versions didn't sync the Google Photos capture timezone, so some existing photos show UTC time in Immich.</p>
+                                </div>
+                                <span class="pill pill-warning" id="tzRepairPill"><span class="status-dot"></span><span id="tzRepairPillText">Action needed</span></span>
+                            </div>
+                            <p id="tzRepairBody" style="margin:0 0 12px;font-size:13px;color:var(--text-secondary);line-height:1.55"></p>
+                            <div id="tzRepairProgressWrap" style="display:none;margin-bottom:14px">
+                                <div class="progress"><div class="progress-fill" id="tzRepairProgressBar"></div></div>
+                                <div class="status-meta">
+                                    <span id="tzRepairProgressDetail">0 / 0 items</span>
+                                    <span id="tzRepairProgressEta"></span>
+                                </div>
+                                <div class="activity-counters" style="margin-top:10px">
+                                    <span>Updated <strong id="tzRepairUpdated">0</strong></span>
+                                    <span>Failed <strong id="tzRepairFailed">0</strong></span>
+                                </div>
+                            </div>
+                            <div class="test-result" id="tzRepairError" style="margin-bottom:12px"></div>
+                            <div class="button-row" id="tzRepairActions">
+                                <button class="btn btn-primary btn-sm" type="button" id="tzRepairApplyBtn" onclick="applyTimezoneRepair()">Fix existing photos</button>
+                                <button class="btn btn-ghost btn-sm" type="button" id="tzRepairDismissBtn" onclick="dismissTimezoneRepair()">Not now</button>
+                                <button class="btn btn-secondary btn-sm" type="button" id="tzRepairCancelBtn" onclick="cancelTimezoneRepair()" style="display:none">Cancel</button>
+                            </div>
+                        </div>
+
                         <div class="card" id="whatsNewCard" style="display:none">
                             <div class="card-header">
                                 <div><h3 id="whatsNewTitle">What's new</h3><p>Recent changes in this version.</p></div>
@@ -2471,6 +2499,8 @@
             privatePoll: null,
             privateLoaded: false,
             privateRunning: false,
+            tzRepairStatus: null,
+            tzRepairPoll: null,
             ntfyToken: '',
             ntfyReplace: false
         };
@@ -2502,9 +2532,17 @@
         };
 
         // Bump APP_VERSION and add the user-facing changes when a release ships.
-        const APP_VERSION = '1.14.5';
+        const APP_VERSION = '1.14.7';
         let setupSignature = '';
         const WHATS_NEW = [
+            {
+                title: 'Timezone sync fix',
+                body: 'New imports now keep the capture timezone from Google Photos when a photo or video does not already include one in EXIF. Files that already have a real timezone stay untouched.'
+            },
+            {
+                title: 'Fix existing photos prompt',
+                body: 'After syncing, the Overview page checks if previously imported photos are missing a timezone (or videos are stuck on UTC) and lets you apply the fix in bulk with an estimated duration.'
+            },
             {
                 title: 'Upload routing preview',
                 body: 'Advanced mode shows which Google account receives each Immich user\'s photos, following the strict or fallback rule. The preview updates as you change the toggle.'
@@ -2516,14 +2554,6 @@
             {
                 title: 'Clear upload permission error',
                 body: 'When the Immich API key cannot download original photos, the upload stops at the first file and says that the key needs the Download assets (asset.download) permission. It no longer reports one failure per photo without a reason.'
-            },
-            {
-                title: 'Shared album sessions',
-                body: 'The upload page and the shared-album check now look at the default Google account browser session first. Cookies you added to that account now count, so a shared album no longer asks for cookies that are already saved.'
-            },
-            {
-                title: 'Immich v3 album uploads',
-                body: 'The Google upload direction reads album assets through Immich v3 search, so photos added to an Immich album are found and uploaded instead of reporting 0 items.'
             }
         ];
 
@@ -5537,10 +5567,185 @@
             }
         }
 
+        function formatEta(seconds) {
+            const s = Math.max(0, Math.round(seconds || 0));
+            if (s < 60) return `~${Math.max(1, s)}s`;
+            const m = Math.ceil(s / 60);
+            if (m < 60) return `~${m} min`;
+            const h = Math.floor(m / 60);
+            const rem = m % 60;
+            return rem ? `~${h}h ${rem}m` : `~${h}h`;
+        }
+
+        function scheduleTzRepairPoll(status) {
+            if (state.tzRepairPoll) {
+                clearTimeout(state.tzRepairPoll);
+                state.tzRepairPoll = null;
+            }
+            if (!status) return;
+            const delay = status.running ? 1000 : (status.scanning && !status.dismissed ? 3000 : 0);
+            if (delay > 0) {
+                state.tzRepairPoll = setTimeout(loadTimezoneRepair, delay);
+            }
+        }
+
+        function renderTimezoneRepair(status) {
+            const card = $('timezoneRepairCard');
+            if (!card) return;
+            if (!status) {
+                card.style.display = 'none';
+                return;
+            }
+            const hasCompleted = !isZeroTime(status.completedAt);
+            const show = !!status.running || (!status.dismissed && (status.affectedCount > 0 || hasCompleted));
+            if (!show) {
+                card.style.display = 'none';
+                return;
+            }
+            card.style.display = 'block';
+
+            const pill = $('tzRepairPill');
+            const pillText = $('tzRepairPillText');
+            const progressWrap = $('tzRepairProgressWrap');
+            const errEl = $('tzRepairError');
+            const applyBtn = $('tzRepairApplyBtn');
+            const dismissBtn = $('tzRepairDismissBtn');
+            const cancelBtn = $('tzRepairCancelBtn');
+
+            if (status.error) {
+                errEl.textContent = status.error;
+                errEl.className = 'test-result danger';
+            } else {
+                errEl.textContent = '';
+                errEl.className = 'test-result';
+            }
+
+            if (status.running) {
+                $('tzRepairTitle').textContent = 'Updating timezones…';
+                $('tzRepairSubtitle').textContent = 'Applying Google Photos capture timezones to existing Immich assets without re-uploading files.';
+                pill.className = 'pill pill-accent';
+                pillText.textContent = 'Running';
+                progressWrap.style.display = 'block';
+                const total = status.total || 0;
+                const processed = status.processed || 0;
+                const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+                $('tzRepairProgressBar').style.width = pct + '%';
+                $('tzRepairProgressDetail').textContent = `${processed} / ${total} items`;
+                $('tzRepairProgressEta').textContent = status.estimatedSeconds > 0 ? `${formatEta(status.estimatedSeconds)} left` : '';
+                $('tzRepairUpdated').textContent = status.updated || 0;
+                $('tzRepairFailed').textContent = status.failed || 0;
+                $('tzRepairBody').textContent = 'Immich will finish updating its internal sidecars and local times in the background.';
+                applyBtn.style.display = 'none';
+                dismissBtn.style.display = 'none';
+                cancelBtn.style.display = 'inline-flex';
+                return;
+            }
+
+            if (hasCompleted && status.affectedCount === 0) {
+                $('tzRepairTitle').textContent = 'Timezones updated';
+                $('tzRepairSubtitle').textContent = 'Immich finishes refreshing sidecars and timeline sorting in the background.';
+                pill.className = status.failed > 0 ? 'pill pill-warning' : 'pill pill-success';
+                pillText.textContent = status.failed > 0 ? 'Done with errors' : 'Done';
+                progressWrap.style.display = 'block';
+                $('tzRepairProgressBar').style.width = '100%';
+                $('tzRepairProgressDetail').textContent = `${status.processed || 0} / ${status.total || 0} items`;
+                $('tzRepairProgressEta').textContent = '';
+                $('tzRepairUpdated').textContent = status.updated || 0;
+                $('tzRepairFailed').textContent = status.failed || 0;
+                $('tzRepairBody').textContent = `Updated ${status.updated || 0} existing ${status.updated === 1 ? 'item' : 'items'}. No files were re-uploaded.`;
+                applyBtn.style.display = 'none';
+                dismissBtn.textContent = 'Dismiss';
+                dismissBtn.style.display = 'inline-flex';
+                cancelBtn.style.display = 'none';
+                return;
+            }
+
+            $('tzRepairTitle').textContent = 'Fix timezones on existing photos?';
+            $('tzRepairSubtitle').textContent = 'Earlier versions did not sync the Google Photos capture timezone, so some existing photos show UTC time in Immich.';
+            pill.className = 'pill pill-warning';
+            pillText.textContent = `${status.affectedCount} found`;
+            progressWrap.style.display = 'none';
+
+            const parts = [];
+            if (status.imageCount > 0) parts.push(`${status.imageCount} ${status.imageCount === 1 ? 'photo' : 'photos'}`);
+            if (status.videoCount > 0) parts.push(`${status.videoCount} ${status.videoCount === 1 ? 'video' : 'videos'}`);
+            const breakdown = parts.length ? parts.join(' and ') : `${status.affectedCount} items`;
+            const albumPart = status.albumCount > 0 ? ` across ${status.albumCount} ${status.albumCount === 1 ? 'album' : 'albums'}` : '';
+            const eta = formatEta(status.estimatedSeconds);
+            $('tzRepairBody').textContent = `Found ${breakdown}${albumPart} missing a capture timezone (or videos stuck on UTC). Estimated time: ${eta}. Nothing is re-uploaded; Immich finishes indexing in the background.`;
+
+            applyBtn.style.display = 'inline-flex';
+            applyBtn.disabled = false;
+            dismissBtn.textContent = 'Not now';
+            dismissBtn.style.display = 'inline-flex';
+            cancelBtn.style.display = 'none';
+        }
+
+        async function loadTimezoneRepair() {
+            try {
+                const res = await fetch('/api/timezone-repair', { cache: 'no-store' });
+                if (!res.ok) return;
+                const status = await res.json();
+                state.tzRepairStatus = status;
+                renderTimezoneRepair(status);
+                scheduleTzRepairPoll(status);
+            } catch (err) {
+                // Non-critical prompt; retry on next sync or page load.
+            }
+        }
+
+        async function applyTimezoneRepair() {
+            const btn = $('tzRepairApplyBtn');
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/timezone-repair/apply', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not start timezone repair');
+                const status = data.status || null;
+                state.tzRepairStatus = status;
+                renderTimezoneRepair(status);
+                scheduleTzRepairPoll(status);
+            } catch (err) {
+                if (btn) btn.disabled = false;
+                $('tzRepairError').textContent = err.message;
+                $('tzRepairError').className = 'test-result danger';
+            }
+        }
+
+        async function dismissTimezoneRepair() {
+            try {
+                const res = await fetch('/api/timezone-repair/dismiss', { method: 'POST' });
+                if (!res.ok) return;
+                const status = await res.json();
+                state.tzRepairStatus = status;
+                renderTimezoneRepair(status);
+                scheduleTzRepairPoll(status);
+            } catch (err) {
+                showToast('Could not dismiss prompt', true);
+            }
+        }
+
+        async function cancelTimezoneRepair() {
+            try {
+                const res = await fetch('/api/timezone-repair/cancel', { method: 'POST' });
+                if (!res.ok) return;
+                const status = await res.json();
+                state.tzRepairStatus = status;
+                renderTimezoneRepair(status);
+                scheduleTzRepairPoll(status);
+            } catch (err) {
+                showToast('Could not cancel timezone repair', true);
+            }
+        }
+
         function applySnapshot(payload) {
             const snap = payload && payload.snapshot ? payload.snapshot : payload;
             if (!snap) return;
+            const prevCompleted = live.snapshot ? live.snapshot.cycleEndedAt : null;
             live.snapshot = snap;
+            if (snap.cycleEndedAt && snap.cycleEndedAt !== prevCompleted && !isZeroTime(snap.cycleEndedAt)) {
+                loadTimezoneRepair();
+            }
             updateOverview(snap, payload.immichUser);
             updateActivityCard(snap);
             if (!live.paused) {
@@ -5810,6 +6015,7 @@
         renderWhatsNew();
         loadConfig();
         pollStatus();
+        loadTimezoneRepair();
         connectLive();
         setInterval(() => {
             if (!live.connected) refreshActivity();

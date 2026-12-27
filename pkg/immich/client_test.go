@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNormalizeAssetName(t *testing.T) {
@@ -416,5 +417,141 @@ func TestCanonicalAPIURLKeepsBasePathsAndNonDefaultPorts(t *testing.T) {
 		if got := NewClient(input, "", 1).CanonicalAPIURL(); got != want {
 			t.Errorf("%s canonicalizes to %s, want %s", input, got, want)
 		}
+	}
+}
+
+func TestTimeFormattingHelpers(t *testing.T) {
+	utcTime := time.Date(2025, 12, 27, 13, 0, 0, 0, time.UTC)
+	if got := FormatDateTimeOriginal(utcTime); got != "2025-12-27T13:00:00+00:00" {
+		t.Fatalf("FormatDateTimeOriginal(UTC) = %q", got)
+	}
+	plusOne := utcTime.In(time.FixedZone("", 3600))
+	if got := FormatDateTimeOriginal(plusOne); got != "2025-12-27T14:00:00+01:00" {
+		t.Fatalf("FormatDateTimeOriginal(+01:00) = %q", got)
+	}
+
+	tzCases := map[int]string{
+		0:      "UTC+0",
+		3600:   "UTC+1",
+		7200:   "UTC+2",
+		-18000: "UTC-5",
+		19800:  "UTC+5:30",
+		-12600: "UTC-3:30",
+	}
+	for sec, want := range tzCases {
+		if got := FormatTimeZone(sec); got != want {
+			t.Errorf("FormatTimeZone(%d) = %q, want %q", sec, got, want)
+		}
+	}
+
+	for _, tz := range []string{"", "UTC", "utc+0", "UTC-0", "UTC+00:00", "Etc/UTC", "Etc/GMT", "Z", "+00:00", "-00:00"} {
+		if !IsUTCTimeZone(tz) {
+			t.Errorf("IsUTCTimeZone(%q) = false, want true", tz)
+		}
+	}
+	for _, tz := range []string{"UTC+1", "Europe/Berlin", "America/New_York", "UTC-5"} {
+		if IsUTCTimeZone(tz) {
+			t.Errorf("IsUTCTimeZone(%q) = true, want false", tz)
+		}
+	}
+
+	if !ParseAssetTime("").IsZero() || !ParseAssetTime("invalid").IsZero() {
+		t.Fatal("empty/invalid timestamp must return zero time")
+	}
+	parsed := ParseAssetTime("2025-12-27T13:00:00.123Z")
+	if parsed.IsZero() || parsed.Unix() != utcTime.Unix() {
+		t.Fatalf("ParseAssetTime = %v", parsed)
+	}
+}
+
+func TestSearchAssetsPopulatesMeta(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"assets":{"items":[
+			{"id":"img1","originalFileName":"gp_a.jpg","type":"IMAGE","localDateTime":"2025-12-27T13:00:00.000Z","exifInfo":{"description":"desc","dateTimeOriginal":"2025-12-27T13:00:00.000Z","timeZone":null}},
+			{"id":"img2","originalFileName":"gp_b.jpg","type":"IMAGE","localDateTime":"","exifInfo":{"description":"","dateTimeOriginal":"","timeZone":"Europe/Berlin"}}
+		],"nextCursor":null,"nextPage":null}}`))
+	}))
+	defer server.Close()
+
+	index, err := NewClient(server.URL, "key", 1).SearchAssets(context.Background(), "gphotos2immich-go", "")
+	if err != nil {
+		t.Fatalf("SearchAssets failed: %v", err)
+	}
+	m1 := index.Meta["img1"]
+	if m1.Type != "IMAGE" || m1.DateTimeOriginal != "2025-12-27T13:00:00.000Z" || m1.TimeZone != "" {
+		t.Fatalf("img1 meta = %+v", m1)
+	}
+	m2 := index.Meta["img2"]
+	if m2.DateTimeOriginal != "" || m2.TimeZone != "Europe/Berlin" {
+		t.Fatalf("img2 meta = %+v", m2)
+	}
+}
+
+func TestUpdateAssetMetadata(t *testing.T) {
+	var bodies []map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/assets/a1" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL, "key", 1)
+	// Empty update is a no-op
+	if err := client.UpdateAssetMetadata(context.Background(), "a1", AssetMetadataUpdate{}); err != nil {
+		t.Fatalf("empty update failed: %v", err)
+	}
+	if err := client.UpdateAssetMetadata(context.Background(), "a1", AssetMetadataUpdate{Description: "hi", DateTimeOriginal: "2025-12-27T14:00:00+01:00"}); err != nil {
+		t.Fatalf("combined update failed: %v", err)
+	}
+	if err := client.UpdateAssetMetadata(context.Background(), "a1", AssetMetadataUpdate{DateTimeOriginal: "2025-12-27T14:00:00+01:00"}); err != nil {
+		t.Fatalf("date-only update failed: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(bodies))
+	}
+	if bodies[0]["description"] != "hi" || bodies[0]["dateTimeOriginal"] != "2025-12-27T14:00:00+01:00" {
+		t.Fatalf("body[0] = %#v", bodies[0])
+	}
+	if _, hasDesc := bodies[1]["description"]; hasDesc || bodies[1]["dateTimeOriginal"] != "2025-12-27T14:00:00+01:00" {
+		t.Fatalf("body[1] = %#v", bodies[1])
+	}
+}
+
+func TestBulkUpdateTimeZoneBatchesBy100(t *testing.T) {
+	var sizes []int
+	var gotTZ string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/assets" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			IDs      []string `json:"ids"`
+			TimeZone string   `json:"timeZone"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		sizes = append(sizes, len(body.IDs))
+		gotTZ = body.TimeZone
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	ids := make([]string, 205)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("id-%d", i)
+	}
+	client := NewClient(server.URL, "key", 1)
+	if err := client.BulkUpdateTimeZone(context.Background(), ids, "UTC+2"); err != nil {
+		t.Fatalf("BulkUpdateTimeZone failed: %v", err)
+	}
+	if len(sizes) != 3 || sizes[0] != 100 || sizes[1] != 100 || sizes[2] != 5 || gotTZ != "UTC+2" {
+		t.Fatalf("batches = %v tz = %q", sizes, gotTZ)
 	}
 }

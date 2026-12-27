@@ -24,28 +24,33 @@ import (
 	"warreth.dev/gphotos2immich/pkg/redact"
 	"warreth.dev/gphotos2immich/pkg/state"
 	"warreth.dev/gphotos2immich/pkg/syncback"
+	"warreth.dev/gphotos2immich/pkg/tzrepair"
 )
 
 type App struct {
-	Cfg           *config.Config
-	Client        *immich.Client
-	GPClient      *googlephotos.Client
-	Logger        *slog.Logger
-	State         *state.SyncState
-	SyncBack      *syncback.Service
-	PrivateImport *privateimport.Manager
-	Notifier      *notify.Service
-	ImmichUserID  string
-	syncCh        chan struct{}
-	descriptionCh chan descriptionUpdate
-	configCh      chan struct{}
-	cfgMu         sync.RWMutex
+	Cfg            *config.Config
+	Client         *immich.Client
+	GPClient       *googlephotos.Client
+	Logger         *slog.Logger
+	State          *state.SyncState
+	SyncBack       *syncback.Service
+	PrivateImport  *privateimport.Manager
+	TimezoneRepair *tzrepair.Manager
+	Notifier       *notify.Service
+	ImmichUserID   string
+	syncCh         chan struct{}
+	descriptionCh  chan descriptionUpdate
+	configCh       chan struct{}
+	cfgMu          sync.RWMutex
 }
 
 type descriptionUpdate struct {
 	client          *immich.Client
 	assetID         string
 	description     string
+	takenAt         time.Time
+	hasTimezone     bool
+	isVideo         bool
 	waitForMetadata bool
 	force           bool
 }
@@ -101,6 +106,7 @@ func New(cfg *config.Config) (*App, error) {
 		Logger:      logger,
 		StagingRoot: filepath.Join(dataDir, "private-staging"),
 	})
+	application.TimezoneRepair = tzrepair.NewManager(filepath.Join(dataDir, "timezone-repair.json"), workers, logger)
 	return application, nil
 }
 
@@ -235,12 +241,13 @@ func (a *App) TriggerSync() {
 	}
 }
 
-// queueDescription schedules an asset description update without blocking the
+// queueDescription schedules an asset metadata update without blocking the
 // upload workers. Immich v3 ignores the description field on upload and its
-// metadata-extraction job can overwrite a description written too early, so
-// updates are applied asynchronously after extraction has finished.
+// metadata-extraction job can overwrite a description or timezone written too
+// early, so updates are applied asynchronously after extraction has finished.
 func (a *App) queueDescription(update descriptionUpdate) {
-	if update.assetID == "" || update.description == "" {
+	hasDate := update.hasTimezone && !update.takenAt.IsZero()
+	if update.assetID == "" || (update.description == "" && !hasDate) {
 		return
 	}
 	select {
@@ -266,17 +273,36 @@ func isPermissionError(err error) bool {
 	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusForbidden
 }
 
+func needsUploadTimezoneFix(asset *immich.Asset, takenAt time.Time, isVideo bool) bool {
+	if asset == nil || takenAt.IsZero() {
+		return false
+	}
+	tz := strings.TrimSpace(asset.ExifInfo.TimeZone)
+	if tz == "" {
+		return true
+	}
+	_, offsetSec := takenAt.Zone()
+	if (isVideo || asset.Type == "VIDEO") && offsetSec != 0 && immich.IsUTCTimeZone(tz) {
+		return true
+	}
+	return false
+}
+
 func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpdate) {
 	client := update.client
 	if client == nil {
 		client = a.Client
 	}
+	var fetched *immich.Asset
 	if update.waitForMetadata {
 		deadline := time.Now().Add(30 * time.Second)
 		for {
 			asset, err := client.GetAsset(ctx, update.assetID)
-			if err == nil && asset.HasMetadata {
-				break
+			if err == nil {
+				fetched = asset
+				if asset.HasMetadata {
+					break
+				}
 			}
 			var httpErr *immich.HTTPError
 			if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound {
@@ -293,29 +319,45 @@ func (a *App) applyDescriptionUpdate(ctx context.Context, update descriptionUpda
 		}
 	}
 
-	if !update.force {
-		asset, err := client.GetAsset(ctx, update.assetID)
-		if err == nil {
-			current := asset.ExifInfo.Description
-			if current != "" && current != update.description && !strings.Contains(current, "Source Album:") {
-				a.Logger.Debug("Leaving user-edited description untouched", "asset_id", update.assetID)
-				return
-			}
+	if fetched == nil && (!update.force || update.hasTimezone) {
+		if asset, err := client.GetAsset(ctx, update.assetID); err == nil {
+			fetched = asset
 		}
 	}
 
-	if err := client.UpdateAssetDescription(ctx, update.assetID, update.description); err != nil {
+	payload := immich.AssetMetadataUpdate{Description: update.description}
+	if !update.force && payload.Description != "" && fetched != nil {
+		current := fetched.ExifInfo.Description
+		if current != "" && current != payload.Description && !strings.Contains(current, "Source Album:") {
+			a.Logger.Debug("Leaving user-edited description untouched", "asset_id", update.assetID)
+			payload.Description = ""
+		}
+	}
+
+	if update.hasTimezone && !update.takenAt.IsZero() && needsUploadTimezoneFix(fetched, update.takenAt, update.isVideo) {
+		payload.DateTimeOriginal = immich.FormatDateTimeOriginal(update.takenAt)
+	}
+
+	if payload.Description == "" && payload.DateTimeOriginal == "" {
+		return
+	}
+
+	if err := client.UpdateAssetMetadata(ctx, update.assetID, payload); err != nil {
 		if isPermissionError(err) {
-			a.Logger.Warn("Immich API key is missing the asset.update permission; descriptions and live-photo links cannot be updated",
+			a.Logger.Warn("Immich API key is missing the asset.update permission; descriptions, timezones and live-photo links cannot be updated",
 				"asset_id", update.assetID, "error", err)
 			return
 		}
-		a.Logger.Warn("Failed to update asset description", "asset_id", update.assetID, "error", err)
+		a.Logger.Warn("Failed to update asset metadata", "asset_id", update.assetID, "error", err)
 	}
 }
 
-func (a *App) queueUploadDescription(cfg *config.Config, client *immich.Client, assetID, description string, isDup bool) {
-	if description == "" || assetID == "" {
+func (a *App) queueUploadDescription(cfg *config.Config, client *immich.Client, assetID, description string, p googlephotos.Photo, isVideo, isDup bool) {
+	if assetID == "" {
+		return
+	}
+	hasDate := p.HasTimezone && !p.TakenAt.IsZero()
+	if description == "" && !hasDate {
 		return
 	}
 	if isDup && (cfg == nil || !cfg.UpdateExistingMetadata) {
@@ -325,6 +367,9 @@ func (a *App) queueUploadDescription(cfg *config.Config, client *immich.Client, 
 		client:          client,
 		assetID:         assetID,
 		description:     description,
+		takenAt:         p.TakenAt,
+		hasTimezone:     hasDate && !isDup,
+		isVideo:         isVideo,
 		waitForMetadata: !isDup,
 		force:           !isDup,
 	})
@@ -523,6 +568,8 @@ func (a *App) Run(ctx context.Context) error {
 		}
 
 		if len(due) > 0 {
+			fullCycle := len(due) == len(cfg.GooglePhotos)
+			a.TimezoneRepair.BeginScan(fullCycle)
 			progress.BeginCycle(len(due))
 			a.Logger.Info("Processing due albums", "count", len(due), "album_workers", albumWorkers)
 
@@ -588,6 +635,7 @@ func (a *App) Run(ctx context.Context) error {
 				}
 			}
 			progress.FinishCycle(added, skipped, failed, len(failedAlbums))
+			a.TimezoneRepair.FinishScan(fullCycle && len(failedAlbums) == 0)
 
 			// Schedule next runs and record completion
 			nowCompleted := time.Now()
@@ -751,6 +799,13 @@ func (a *App) prefetchAlbumAssets(ctx context.Context, albumID string, owner *im
 	for _, asset := range album.Assets {
 		if owner.id == "" || asset.OwnerID == "" || asset.OwnerID == owner.id {
 			index.Add(asset.Id, asset.OriginalFileName, asset.Type, "")
+			index.Meta[asset.Id] = immich.AssetMeta{
+				Type:             asset.Type,
+				FileCreatedAt:    asset.FileCreatedAt,
+				LocalDateTime:    asset.LocalDateTime,
+				DateTimeOriginal: asset.DateTimeOriginal,
+				TimeZone:         asset.TimeZone,
+			}
 		}
 	}
 	return index, nil
@@ -965,6 +1020,20 @@ func (a *App) importAlbum(ctx context.Context, cfg *config.Config, ac config.Goo
 	return result
 }
 
+func assetMetaFromIndexes(assetID string, globalAssets, albumAssets *immich.AssetIndex) immich.AssetMeta {
+	if globalAssets != nil {
+		if meta, ok := globalAssets.Meta[assetID]; ok {
+			return meta
+		}
+	}
+	if albumAssets != nil {
+		if meta, ok := albumAssets.Meta[assetID]; ok {
+			return meta
+		}
+	}
+	return immich.AssetMeta{}
+}
+
 func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *importOwner, p googlephotos.Photo, albumTitle, albumURL string, albumAssets *immich.AssetIndex) (string, bool, int64, int64, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -990,6 +1059,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 	if assetId, exists := findIndexedAsset(albumAssets, baseName, isVideoItem); exists {
 		a.Logger.Debug("Asset already in album (Immich album lookup)", "id", assetId, "filename", baseName)
 		a.State.Set(stateKey, assetId)
+		a.TimezoneRepair.Record(client, assetId, albumTitle, p, assetMetaFromIndexes(assetId, globalAssets, albumAssets))
 		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
 		return "", false, 0, 0, nil
 	}
@@ -999,6 +1069,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 	if assetId, exists := findIndexedAsset(globalAssets, baseName, isVideoItem); exists {
 		a.Logger.Debug("Asset exists in Immich (global search), adding to album", "id", assetId, "filename", baseName)
 		a.State.Set(stateKey, assetId)
+		a.TimezoneRepair.Record(client, assetId, albumTitle, p, assetMetaFromIndexes(assetId, globalAssets, albumAssets))
 		a.maybeQueueDescription(cfg, client, assetId, p, albumTitle, albumURL, globalAssets)
 		return assetId, false, 0, 0, nil
 	}
@@ -1010,6 +1081,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 	switch stateAction {
 	case stateUse:
 		a.Logger.Debug("Asset found in persistent dedup cache", "id", stateAssetID, "filename", baseName)
+		a.TimezoneRepair.Record(client, stateAssetID, albumTitle, p, assetMetaFromIndexes(stateAssetID, globalAssets, albumAssets))
 		a.maybeQueueDescription(cfg, client, stateAssetID, p, albumTitle, albumURL, globalAssets)
 		if albumAssets != nil && albumAssets.IDs[stateAssetID] {
 			return "", false, 0, 0, nil
@@ -1191,7 +1263,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 				bytesUploaded += videoPayload.Size()
 			}
 			a.State.Set(stateKey, uploadedId)
-			a.queueUploadDescription(cfg, client, uploadedId, description, isDup)
+			a.queueUploadDescription(cfg, client, uploadedId, description, p, false, isDup)
 			if isDup {
 				a.Logger.Debug("Motion photo deduplicated by Immich", "filename", filename, "id", uploadedId)
 				return uploadedId, false, bytesDownloaded, bytesUploaded, nil
@@ -1214,7 +1286,7 @@ func (a *App) processItem(ctx context.Context, cfg *config.Config, owner *import
 
 	bytesUploaded := primaryPayload.Size()
 	a.State.Set(stateKey, uploadedId)
-	a.queueUploadDescription(cfg, client, uploadedId, description, isDup)
+	a.queueUploadDescription(cfg, client, uploadedId, description, p, isVideo, isDup)
 
 	if isDup {
 		a.Logger.Debug("Asset deduplicated by Immich", "filename", filename, "id", uploadedId)

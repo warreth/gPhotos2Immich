@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testCookies(t *testing.T) string {
@@ -425,5 +426,68 @@ func TestValidateCookies(t *testing.T) {
 	}
 	if session.At != "at-token" || session.RPCPrefix != "/_/PhotosUi" {
 		t.Fatalf("session = %#v", session)
+	}
+}
+
+func TestTimezoneOffsetParsing(t *testing.T) {
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.FormValue("f.req"), "snAcKc") {
+			fmt.Fprint(w, rpcBody("snAcKc", []any{
+				nil,
+				[]any{
+					[]any{"m-pos", []any{"https://thumb/1"}, int64(1766840400000), nil, int64(3600000)},
+					[]any{"m-neg", []any{"https://thumb/2"}, int64(1766840400000), nil, int64(-18000000)},
+					[]any{"m-zero", []any{"https://thumb/3"}, int64(1766840400000), nil, int64(0)},
+					[]any{"m-null", []any{"https://thumb/4"}, int64(1766840400000), nil, nil},
+				},
+				"",
+				nil,
+			}))
+			return
+		}
+		fmt.Fprint(w, rpcBatchBody(
+			map[string]any{
+				"id": "fDcn4b",
+				"data": []any{
+					[]any{"ignored", "", "photo.jpg", int64(1766840400000), int64(7200000), int64(1234), 100, 200},
+				},
+			},
+			map[string]any{
+				"id":   "VrseUb",
+				"data": []any{nil, nil, nil, nil, nil, nil, nil, "https://example.com/original"},
+			},
+		))
+	})
+
+	items, err := client.ListAlbumItems(context.Background(), "AF1QipAlbum")
+	if err != nil {
+		t.Fatalf("ListAlbumItems failed: %v", err)
+	}
+	if len(items) != 4 {
+		t.Fatalf("expected 4 items, got %d", len(items))
+	}
+	_, posOff := items[0].TakenAt.Zone()
+	if !items[0].HasTimezone || posOff != 3600 {
+		t.Fatalf("positive offset item = %+v (off=%d)", items[0], posOff)
+	}
+	_, negOff := items[1].TakenAt.Zone()
+	if !items[1].HasTimezone || negOff != -18000 {
+		t.Fatalf("negative offset item = %+v (off=%d)", items[1], negOff)
+	}
+	_, zeroOff := items[2].TakenAt.Zone()
+	if !items[2].HasTimezone || zeroOff != 0 {
+		t.Fatalf("zero offset item = %+v (off=%d)", items[2], zeroOff)
+	}
+	if items[3].HasTimezone {
+		t.Fatalf("null offset item must not claim timezone: %+v", items[3])
+	}
+
+	info, err := client.GetMediaInfo(context.Background(), "m-pos")
+	if err != nil {
+		t.Fatalf("GetMediaInfo failed: %v", err)
+	}
+	_, infoOff := info.TakenAt.Zone()
+	if !info.HasTimezone || infoOff != 7200 || info.TakenAt.Format(time.RFC3339) != "2025-12-27T15:00:00+02:00" {
+		t.Fatalf("media info = %+v (off=%d)", info, infoOff)
 	}
 }
